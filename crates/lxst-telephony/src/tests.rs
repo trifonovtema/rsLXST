@@ -2781,6 +2781,9 @@ async fn telephony_service_stops_media_streams_on_remote_link_close() {
     );
     assert!(service.media.opus_transmit_stream.is_none());
     assert!(service.media.opus_receive_stream.is_none());
+    // Ratspeak fork: Reticulum closed the Link, not the peer.
+    assert_eq!(service.call_link_closes().take(link_id), Some(false));
+    assert_eq!(service.call_link_closes().take(link_id), None, "taken once");
 }
 
 #[tokio::test]
@@ -4175,8 +4178,18 @@ fn outgoing_teardown_repeats_link_close_and_releases_the_endpoint_with_the_last(
     assert_eq!(receiver.state, LinkState::Closed);
 }
 
-#[test]
-fn responder_teardown_repeats_link_close_until_the_manager_releases_the_link() {
+/// Ratspeak fork: an endpoint with one established responder Link, and the
+/// peer's initiator side of it.
+#[allow(clippy::type_complexity)]
+fn endpoint_with_responder_link() -> (
+    TelephonyRnsEndpoint,
+    mpsc::Receiver<TransportMessage>,
+    mpsc::Sender<DestinationEvent>,
+    TelephonyRuntimeCore,
+    Link,
+    LinkId,
+    mpsc::UnboundedSender<LinkEndpointLifecycleEvent>,
+) {
     let local_identity = Identity::new();
     let (transport_tx, mut transport_rx) = mpsc::channel(16);
     let mut endpoint = TelephonyRnsEndpoint::register(transport_tx, &local_identity).unwrap();
@@ -4199,7 +4212,11 @@ fn responder_teardown_repeats_link_close_until_the_manager_releases_the_link() {
         .unwrap();
     let mut core = TelephonyRuntimeCore::new();
     endpoint.try_drive_ready(&mut core).unwrap();
-    let TransportMessage::BindLinkEndpoint { result_tx, .. } = transport_rx.try_recv().unwrap()
+    let TransportMessage::BindLinkEndpoint {
+        result_tx,
+        lifecycle_tx,
+        ..
+    } = transport_rx.try_recv().unwrap()
     else {
         panic!("expected the responder endpoint binding");
     };
@@ -4235,8 +4252,37 @@ fn responder_teardown_repeats_link_close_until_the_manager_releases_the_link() {
         })
         .unwrap();
     endpoint.try_drive_ready(&mut core).unwrap();
-    while transport_rx.try_recv().is_ok() {}
+    // The transport admits what the manager sent (the AVAILABLE signal).
+    while let Ok(message) = transport_rx.try_recv() {
+        if let TransportMessage::SendLinkEndpoint { result_tx, .. } = message {
+            let _ = result_tx.send(LinkEndpointSendResult::Sent);
+        }
+    }
+    endpoint.try_drive_ready(&mut core).unwrap();
     assert!(endpoint.manager.get_link(&link_id).is_some());
+
+    (
+        endpoint,
+        transport_rx,
+        destination_tx,
+        core,
+        initiator,
+        link_id,
+        lifecycle_tx,
+    )
+}
+
+#[test]
+fn responder_teardown_repeats_link_close_until_the_manager_releases_the_link() {
+    let (
+        mut endpoint,
+        mut transport_rx,
+        _destination_tx,
+        _core,
+        mut initiator,
+        link_id,
+        _lifecycle,
+    ) = endpoint_with_responder_link();
 
     assert_eq!(
         endpoint
@@ -5165,4 +5211,89 @@ async fn caller_streams_started_after_connecting_carry_media_when_callee_establi
             profile.sample_frames_per_packet()
         );
     }
+}
+
+// Ratspeak fork: the peer's LINKCLOSE says the peer hung up.
+#[tokio::test]
+async fn a_call_ended_by_the_peers_link_close_says_the_peer_closed_it() {
+    let profile = Profile::BandwidthUltraLow;
+    let (mut service, mut remote, link_id, link_event_tx, mut service_events, _transport_rx) =
+        established_outgoing_service_with_transport(profile, 0xB1, 16);
+    let close = remote.teardown(CloseReason::InitiatorClosed).unwrap();
+    link_event_tx
+        .try_send(DestinationEvent::InboundPacket {
+            interface_owner: None,
+            raw: Bytes::from(link_data_packet(
+                link_id,
+                rns_wire::context::PacketContext::LinkClose,
+                &close,
+            )),
+            interface_id: 1,
+            metrics: PacketMetrics::default(),
+        })
+        .unwrap();
+    let closes = service.call_link_closes();
+    assert!(service.drive_ready().await);
+    let events = collect_ready_service_events(&mut service_events);
+    assert!(events.contains(&TelephonyServiceEvent::CallTerminated {
+        link_id,
+        reason: None,
+    }));
+    assert_eq!(closes.take(link_id), Some(true), "the peer closed the Link");
+    assert!(!service.endpoint.take_closed_by_peer(link_id), "forgotten");
+}
+
+// Ratspeak fork: a local hang-up records nothing about the Link.
+#[tokio::test]
+async fn a_local_hangup_records_no_link_close() {
+    let profile = Profile::BandwidthUltraLow;
+    let (mut service, _remote, link_id, _link_event_tx, mut service_events, _transport_rx) =
+        established_outgoing_service_with_transport(profile, 0xB2, 16);
+    assert!(
+        service
+            .handle_control(TelephonyControl::Hangup {
+                ring_timeout: false
+            })
+            .await
+    );
+    let events = collect_ready_service_events(&mut service_events);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TelephonyServiceEvent::CallTerminated { .. }))
+    );
+    assert_eq!(service.call_link_closes().take(link_id), None);
+}
+
+#[test]
+fn a_responder_link_closed_by_the_peer_is_noted() {
+    let (mut endpoint, _transport_rx, destination_tx, mut core, mut initiator, link_id, _lifecycle) =
+        endpoint_with_responder_link();
+    let close = initiator.teardown(CloseReason::InitiatorClosed).unwrap();
+    destination_tx
+        .try_send(DestinationEvent::InboundPacket {
+            interface_owner: None,
+            raw: Bytes::from(link_data_packet(
+                link_id,
+                rns_wire::context::PacketContext::LinkClose,
+                &close,
+            )),
+            interface_id: 7,
+            metrics: PacketMetrics::default(),
+        })
+        .unwrap();
+    endpoint.try_drive_ready(&mut core).unwrap();
+    assert!(endpoint.manager.get_link(&link_id).is_none());
+    assert!(endpoint.take_closed_by_peer(link_id));
+    assert!(!endpoint.take_closed_by_peer(link_id));
+}
+
+#[test]
+fn a_responder_link_closed_locally_is_not_noted_as_the_peers() {
+    let (mut endpoint, _transport_rx, _destination_tx, _core, _initiator, link_id, _lifecycle) =
+        endpoint_with_responder_link();
+    endpoint
+        .manager
+        .close_link(link_id, CloseReason::DestinationClosed, false);
+    assert!(!endpoint.take_closed_by_peer(link_id));
 }

@@ -1106,6 +1106,34 @@ impl Default for TelephonyServiceChannelConfig {
     }
 }
 
+/// Ratspeak fork: who closed the Link of each call that ended because its
+/// Link closed, for telling "the peer hung up" from "the connection was
+/// lost". A clone shares the record with the service.
+#[derive(Clone, Debug, Default)]
+pub struct CallLinkCloses(std::sync::Arc<std::sync::Mutex<HashMap<LinkId, bool>>>);
+
+impl CallLinkCloses {
+    /// For a call whose `CallTerminated { reason: None }` came because its
+    /// Link closed without a local hang-up: `Some(true)` when the peer's
+    /// authenticated LINKCLOSE closed it, `Some(false)` when Reticulum
+    /// closed it (stale, interface gone, failed send). `None` for any other
+    /// end. The answer is recorded before the `CallTerminated` is sent, and
+    /// is forgotten once taken.
+    pub fn take(&self, link_id: LinkId) -> Option<bool> {
+        self.0.lock().ok()?.remove(&link_id)
+    }
+
+    fn record(&self, link_id: LinkId, by_peer: bool) {
+        if let Ok(mut closes) = self.0.lock() {
+            // Nobody took the old ones; keep the record small.
+            if closes.len() >= 64 {
+                closes.clear();
+            }
+            closes.insert(link_id, by_peer);
+        }
+    }
+}
+
 pub struct TelephonyServiceParts {
     pub service: TelephonyService,
     pub control_tx: mpsc::Sender<TelephonyControl>,
@@ -1299,9 +1327,16 @@ pub struct TelephonyService {
     startup_announce_retries_remaining: u8,
     outgoing_discovery: Option<OutgoingDiscoveryState>,
     media: TelephonyServiceMedia,
+    call_link_closes: CallLinkCloses,
 }
 
 impl TelephonyService {
+    /// Ratspeak fork: who closed the Link of a call that ended from the other
+    /// side; take it on that call's `CallTerminated`.
+    pub fn call_link_closes(&self) -> CallLinkCloses {
+        self.call_link_closes.clone()
+    }
+
     pub fn registered(
         transport_tx: mpsc::Sender<TransportMessage>,
         identity: &Identity,
@@ -1389,6 +1424,7 @@ impl TelephonyService {
             startup_announce_retries_remaining,
             outgoing_discovery: None,
             media: TelephonyServiceMedia::default(),
+            call_link_closes: CallLinkCloses::default(),
         }
     }
 
@@ -2186,6 +2222,17 @@ impl TelephonyService {
             Ok(steps) => {
                 let emit_snapshot_after_steps = !steps.is_empty();
                 for step in steps {
+                    // Ratspeak fork: a call whose Link closed records who closed it.
+                    for command in &step.step.commands {
+                        if let TelephonyCommand::CallTerminated {
+                            link_id,
+                            reason: None,
+                        } = command
+                        {
+                            let by_peer = self.endpoint.take_closed_by_peer(*link_id);
+                            self.call_link_closes.record(*link_id, by_peer);
+                        }
+                    }
                     let service_events = service_events_from_commands(&step.step.commands);
                     let media_received = media_received_event(&step.step);
                     let (opus_received_events, decode_errors) =
@@ -2485,6 +2532,16 @@ impl TelephonyService {
     }
 }
 
+fn note_closed_by_peer(links: &std::sync::Mutex<HashSet<LinkId>>, link_id: LinkId) {
+    if let Ok(mut links) = links.lock() {
+        // Only a call's Link is ever looked up; forget stale entries.
+        if links.len() >= 64 {
+            links.clear();
+        }
+        links.insert(link_id);
+    }
+}
+
 fn service_events_from_commands(commands: &[TelephonyCommand]) -> Vec<TelephonyServiceEvent> {
     commands
         .iter()
@@ -2635,6 +2692,8 @@ pub struct TelephonyRnsEndpoint {
     pending_outgoing_cleanup: VecDeque<PendingOutgoingCleanup>,
     media_drops: HashMap<LinkId, u64>,
     closing_links: Vec<ClosingLink>,
+    /// Ratspeak fork: Links the peer closed with an authenticated LINKCLOSE.
+    closed_by_peer: std::sync::Arc<std::sync::Mutex<HashSet<LinkId>>>,
 }
 
 /// Ratspeak fork: a Link this side closed, whose LINKCLOSE goes out again
@@ -2750,6 +2809,7 @@ impl TelephonyRnsEndpoint {
             pending_outgoing_cleanup: VecDeque::new(),
             media_drops: HashMap::new(),
             closing_links: Vec::new(),
+            closed_by_peer: Default::default(),
         })
     }
 
@@ -2951,6 +3011,7 @@ impl TelephonyRnsEndpoint {
 
     pub fn try_recv_link_event(&mut self) -> Result<Option<TelephonyLinkEvent>, Error> {
         if let Ok(link_id) = self.link_established_rx.try_recv() {
+            self.watch_responder_close(link_id);
             return Ok(Some(TelephonyLinkEvent::LinkEstablished { link_id }));
         }
         if let Ok((link_id, remote_identity)) = self.link_identified_rx.try_recv() {
@@ -3005,6 +3066,10 @@ impl TelephonyRnsEndpoint {
                     if self.link_is_closing(*link_id) =>
                 {
                     continue;
+                }
+                Some(TelephonyLinkEvent::LinkEstablished { link_id }) => {
+                    let link_id = *link_id;
+                    self.watch_responder_close(link_id);
                 }
                 Some(TelephonyLinkEvent::LinkClosed { link_id }) => {
                     let link_id = *link_id;
@@ -3662,6 +3727,31 @@ impl TelephonyRnsEndpoint {
         self.media_drops.get(&link_id).copied().unwrap_or(0)
     }
 
+    /// Ratspeak fork: whether the peer closed this Link with an authenticated
+    /// LINKCLOSE, forgetting it.
+    fn take_closed_by_peer(&mut self, link_id: LinkId) -> bool {
+        self.closed_by_peer
+            .lock()
+            .is_ok_and(|mut links| links.remove(&link_id))
+    }
+
+    fn note_closed_by_peer(&self, link_id: LinkId) {
+        note_closed_by_peer(&self.closed_by_peer, link_id);
+    }
+
+    /// Ratspeak fork: a responder Link records why it closed; the peer's
+    /// LINKCLOSE closes it as `InitiatorClosed`.
+    fn watch_responder_close(&mut self, link_id: LinkId) {
+        let closed_by_peer = self.closed_by_peer.clone();
+        if let Some(link) = self.manager.get_link_mut(&link_id) {
+            link.set_link_closed_callback(move |link| {
+                if link.teardown_reason == Some(CloseReason::InitiatorClosed) {
+                    note_closed_by_peer(&closed_by_peer, link.link_id);
+                }
+            });
+        }
+    }
+
     fn link_is_closing(&self, link_id: LinkId) -> bool {
         self.closing_links
             .iter()
@@ -4016,6 +4106,7 @@ impl TelephonyRnsEndpoint {
         match header.context {
             rns_wire::context::PacketContext::LinkClose => {
                 if state.link.receive_teardown(body) {
+                    self.note_closed_by_peer(link_id);
                     self.close_outgoing_link_locally(link_id)?;
                     Ok(Some(TelephonyLinkEvent::LinkClosed { link_id }))
                 } else {

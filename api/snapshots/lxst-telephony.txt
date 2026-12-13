@@ -256,6 +256,9 @@ pub fn lxst_telephony::AudioTransmitGate::close(&self)
 pub fn lxst_telephony::AudioTransmitGate::new() -> Self
 pub fn lxst_telephony::AudioTransmitGate::serial(&self) -> u64
 pub fn lxst_telephony::AudioTransmitGate::update(&self, u64, bool) -> bool
+pub struct lxst_telephony::CallLinkCloses(_)
+impl lxst_telephony::CallLinkCloses
+pub fn lxst_telephony::CallLinkCloses::take(&self, lxst_telephony::LinkId) -> core::option::Option<bool>
 pub struct lxst_telephony::CallerAccessPolicy
 pub lxst_telephony::CallerAccessPolicy::allowed: lxst_telephony::CallerAllowPolicy
 pub lxst_telephony::CallerAccessPolicy::blocked: alloc::vec::Vec<lxst_telephony::IdentityHash>
@@ -342,6 +345,7 @@ pub lxst_telephony::TelephonyRuntimeSnapshot::external_busy: bool
 pub lxst_telephony::TelephonyRuntimeSnapshot::pending_link_count: usize
 pub struct lxst_telephony::TelephonyService
 impl lxst_telephony::TelephonyService
+pub fn lxst_telephony::TelephonyService::call_link_closes(&self) -> lxst_telephony::CallLinkCloses
 pub fn lxst_telephony::TelephonyService::new(lxst_telephony::TelephonyRnsEndpoint, lxst_telephony::TelephonyRuntimeCore, tokio::sync::mpsc::bounded::Receiver<lxst_telephony::TelephonyControl>, tokio::sync::mpsc::bounded::Sender<lxst_telephony::TelephonyServiceEvent>) -> Self
 pub fn lxst_telephony::TelephonyService::registered(tokio::sync::mpsc::bounded::Sender<rns_transport::messages::TransportMessage>, &rns_identity::identity::Identity) -> core::result::Result<lxst_telephony::TelephonyServiceParts, lxst_telephony::Error>
 pub fn lxst_telephony::TelephonyService::registered_with_config(tokio::sync::mpsc::bounded::Sender<rns_transport::messages::TransportMessage>, &rns_identity::identity::Identity, lxst_telephony::TelephonyServiceConfig, lxst_telephony::TelephonyServiceChannelConfig) -> core::result::Result<lxst_telephony::TelephonyServiceParts, lxst_telephony::Error>
