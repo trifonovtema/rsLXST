@@ -5,6 +5,7 @@
 ### Ratspeak fork
 
 - A caller starts its audio when the callee's CONNECTING arrives, together with its own ESTABLISHED, instead of waiting for the callee's ESTABLISHED. Over a slow radio that packet came a few hundred milliseconds later, so audio streams a host started on the ESTABLISHED snapshot were refused and the caller stayed mute and deaf; a lost one did the same for the whole call. The wire is unchanged.
+- Hanging up sends the LINKCLOSE three times, at once and after 1 and 2.5 seconds, before the Link endpoint is released, for the caller and the callee alike. Reticulum does not acknowledge a LINKCLOSE; over a half-duplex radio one copy was often lost, and the peer kept the call until its Link went stale, minutes later. Packets that arrive on a closing Link are dropped.
 
 ## 0.4.0 - 2026-11-13
 

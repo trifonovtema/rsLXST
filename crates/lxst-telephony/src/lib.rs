@@ -22,7 +22,7 @@ use rns_identity::destination::{
     DestType, Destination, DestinationError, Direction, ProofStrategy,
 };
 use rns_identity::identity::Identity;
-use rns_link::link::{CloseReason, Link, LinkAction, LinkRole};
+use rns_link::link::{CloseReason, Link, LinkAction, LinkRole, LinkState};
 use rns_runtime::destination_resolver::{
     DestinationResolveError, DestinationResolveOptions, resolve_destination_on_transport,
 };
@@ -58,6 +58,15 @@ pub const TELEPHONY_WAIT_TIME: Duration = Duration::from_secs(70);
 pub const TELEPHONY_RING_TIME: Duration = Duration::from_secs(60);
 /// Housekeeping cadence with no call activity; link events still wake the service at once.
 const TELEPHONY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Ratspeak fork: when a call's Link closes from this side, its LINKCLOSE goes
+/// out at once and again after each of these delays; the last copy also
+/// releases the Link endpoint. Reticulum does not acknowledge a LINKCLOSE, and
+/// over a half-duplex LoRa radio one copy is easily lost while the peer
+/// transmits; the peer then keeps the call for minutes, until its Link goes
+/// stale. A copy after the first is harmless: the peer already closed the
+/// Link, or drops a packet it has seen.
+const LINK_CLOSE_REPEATS: [Duration; 2] =
+    [Duration::from_millis(1_000), Duration::from_millis(2_500)];
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -1479,6 +1488,7 @@ impl TelephonyService {
             || !endpoint.pending_control_results.is_empty()
             || !endpoint.pending_media_results.is_empty()
             || !endpoint.pending_outgoing_cleanup.is_empty()
+            || !endpoint.closing_links.is_empty()
     }
 
     async fn handle_due_announce(&mut self) -> bool {
@@ -1518,6 +1528,7 @@ impl TelephonyService {
         if !commands.is_empty() {
             let _ = self.control_commands(Ok(commands)).await;
         }
+        self.endpoint.finish_closing_links();
 
         let stream_events = self.media.clear_unless_established(None);
         let _ = emit_service_events(self.event_tx.clone(), stream_events).await;
@@ -2623,6 +2634,20 @@ pub struct TelephonyRnsEndpoint {
     pending_media_results: VecDeque<PendingMediaResult>,
     pending_outgoing_cleanup: VecDeque<PendingOutgoingCleanup>,
     media_drops: HashMap<LinkId, u64>,
+    closing_links: Vec<ClosingLink>,
+}
+
+/// Ratspeak fork: a Link this side closed, whose LINKCLOSE goes out again
+/// ([`LINK_CLOSE_REPEATS`]) before its endpoint is released.
+struct ClosingLink {
+    link_id: LinkId,
+    role: LinkEndpointRole,
+    packet: lxst_rns::PackedLinkPacket,
+    since: Instant,
+    repeats_sent: usize,
+    /// An initiator Link keeps its channels until the endpoint is released;
+    /// a responder Link stays with the `LinkManager`.
+    outgoing: Option<OutgoingLinkState>,
 }
 
 struct OutgoingLinkAttempt {
@@ -2724,6 +2749,7 @@ impl TelephonyRnsEndpoint {
             pending_media_results: VecDeque::new(),
             pending_outgoing_cleanup: VecDeque::new(),
             media_drops: HashMap::new(),
+            closing_links: Vec::new(),
         })
     }
 
@@ -2933,10 +2959,15 @@ impl TelephonyRnsEndpoint {
                 remote_identity,
             }));
         }
-        if let Ok((plaintext, link_id)) = self.link_packet_rx.try_recv() {
-            return Ok(Some(TelephonyLinkEvent::LinkPacket { link_id, plaintext }));
+        while let Ok((plaintext, link_id)) = self.link_packet_rx.try_recv() {
+            // Ratspeak fork: the call on a closing Link is over.
+            if !self.link_is_closing(link_id) {
+                return Ok(Some(TelephonyLinkEvent::LinkPacket { link_id, plaintext }));
+            }
         }
         if let Ok(link_id) = self.link_closed_rx.try_recv() {
+            self.closing_links
+                .retain(|closing| closing.link_id != link_id);
             return Ok(Some(TelephonyLinkEvent::LinkClosed { link_id }));
         }
         self.try_recv_outgoing_event()
@@ -2947,25 +2978,42 @@ impl TelephonyRnsEndpoint {
             return Ok(Some(event));
         }
 
-        tokio::select! {
-            event = self.link_established_rx.recv() => {
-                Ok(event.map(|link_id| TelephonyLinkEvent::LinkEstablished { link_id }))
+        loop {
+            let event = tokio::select! {
+                event = self.link_established_rx.recv() => {
+                    event.map(|link_id| TelephonyLinkEvent::LinkEstablished { link_id })
+                }
+                event = self.link_identified_rx.recv() => {
+                    event.map(|(link_id, remote_identity)| TelephonyLinkEvent::RemoteIdentified {
+                        link_id,
+                        remote_identity,
+                    })
+                }
+                event = self.link_packet_rx.recv() => {
+                    event.map(|(plaintext, link_id)| TelephonyLinkEvent::LinkPacket {
+                        link_id,
+                        plaintext,
+                    })
+                }
+                event = self.link_closed_rx.recv() => {
+                    event.map(|link_id| TelephonyLinkEvent::LinkClosed { link_id })
+                }
+            };
+            // Ratspeak fork: the call on a closing Link is over.
+            match &event {
+                Some(TelephonyLinkEvent::LinkPacket { link_id, .. })
+                    if self.link_is_closing(*link_id) =>
+                {
+                    continue;
+                }
+                Some(TelephonyLinkEvent::LinkClosed { link_id }) => {
+                    let link_id = *link_id;
+                    self.closing_links
+                        .retain(|closing| closing.link_id != link_id);
+                }
+                _ => {}
             }
-            event = self.link_identified_rx.recv() => {
-                Ok(event.map(|(link_id, remote_identity)| TelephonyLinkEvent::RemoteIdentified {
-                    link_id,
-                    remote_identity,
-                }))
-            }
-            event = self.link_packet_rx.recv() => {
-                Ok(event.map(|(plaintext, link_id)| TelephonyLinkEvent::LinkPacket {
-                    link_id,
-                    plaintext,
-                }))
-            }
-            event = self.link_closed_rx.recv() => {
-                Ok(event.map(|link_id| TelephonyLinkEvent::LinkClosed { link_id }))
-            }
+            return Ok(event);
         }
     }
 
@@ -3015,6 +3063,7 @@ impl TelephonyRnsEndpoint {
     }
 
     pub fn tick_reticulum(&mut self) {
+        self.advance_closing_links(Instant::now());
         self.flush_outgoing_cleanup();
         self.manager.tick();
 
@@ -3199,6 +3248,10 @@ impl TelephonyRnsEndpoint {
         }
 
         let link_id = command.link_id();
+        let teardown = matches!(command, TelephonyCommand::TeardownLink { .. });
+        if teardown && self.link_is_closing(link_id) {
+            return Ok(TelephonyCommandEffect::Noop);
+        }
         if self.manager.get_link(&link_id).is_some() {
             return match command {
                 TelephonyCommand::SendSignal { .. } | TelephonyCommand::SendSignalPair { .. } => {
@@ -3225,9 +3278,10 @@ impl TelephonyRnsEndpoint {
                     })
                 }
                 TelephonyCommand::TeardownLink { .. } => {
-                    if self
-                        .manager
-                        .close_link(link_id, CloseReason::DestinationClosed, true)
+                    if self.begin_closing_link(link_id, LinkEndpointRole::Responder)
+                        || self
+                            .manager
+                            .close_link(link_id, CloseReason::DestinationClosed, true)
                     {
                         Ok(TelephonyCommandEffect::QueuedLinkPacket {
                             link_id,
@@ -3246,6 +3300,12 @@ impl TelephonyRnsEndpoint {
         {
             self.close_outgoing_link_locally(link_id)?;
             return Ok(TelephonyCommandEffect::Noop);
+        }
+        if teardown && self.begin_closing_link(link_id, LinkEndpointRole::Initiator) {
+            return Ok(TelephonyCommandEffect::QueuedLinkPacket {
+                link_id,
+                kind: QueuedLinkPacketKind::LinkClose,
+            });
         }
 
         let (effect, prepared) = {
@@ -3600,6 +3660,160 @@ impl TelephonyRnsEndpoint {
     /// are not counted; unknown or removed Link counters return zero.
     pub fn media_drop_count(&self, link_id: LinkId) -> u64 {
         self.media_drops.get(&link_id).copied().unwrap_or(0)
+    }
+
+    fn link_is_closing(&self, link_id: LinkId) -> bool {
+        self.closing_links
+            .iter()
+            .any(|closing| closing.link_id == link_id)
+    }
+
+    /// Ratspeak fork: sends the first LINKCLOSE of an open Link and keeps its
+    /// endpoint for the repeats ([`LINK_CLOSE_REPEATS`]). `false` leaves the
+    /// Link untouched, for the immediate teardown.
+    fn begin_closing_link(&mut self, link_id: LinkId, role: LinkEndpointRole) -> bool {
+        let link = match role {
+            LinkEndpointRole::Responder => self.manager.get_link(&link_id),
+            LinkEndpointRole::Initiator => self.outgoing_links.get(&link_id).map(|s| &s.link),
+        };
+        let Some(link) = link.filter(|link| link.state != LinkState::Closed) else {
+            return false;
+        };
+        // The LINKCLOSE of `Link::teardown`: the Link ID sealed with its key.
+        let Ok(encrypted) = link.encrypt(&link_id) else {
+            return false;
+        };
+        let packet = pack_link_context_packet(
+            link_id,
+            rns_wire::context::PacketContext::LinkClose,
+            encrypted,
+        );
+        let encrypted_len = packed_payload_len(&packet);
+        let first = prepare_packed_link_endpoint_send(packet.clone(), role);
+        if self.transport_tx.try_send(first.message).is_err() {
+            return false;
+        }
+        let outgoing = match role {
+            LinkEndpointRole::Responder => {
+                if let Some(link) = self.manager.get_link_mut(&link_id) {
+                    link.record_tx(encrypted_len);
+                }
+                None
+            }
+            LinkEndpointRole::Initiator => {
+                let mut state = self.outgoing_links.remove(&link_id);
+                if let Some(state) = state.as_mut() {
+                    state.link.record_tx(encrypted_len);
+                }
+                // The call is over: forget it as `finish_outgoing_link_locally`
+                // does, but keep the endpoint bound for the repeats.
+                self.outgoing_attempts.remove(&link_id);
+                self.pending_control_results
+                    .retain(|pending| pending.link_id != link_id);
+                self.pending_media_results
+                    .retain(|pending| pending.link_id != link_id);
+                self.media_drops.remove(&link_id);
+                state
+            }
+        };
+        self.closing_links.push(ClosingLink {
+            link_id,
+            role,
+            packet,
+            since: Instant::now(),
+            repeats_sent: 0,
+            outgoing,
+        });
+        true
+    }
+
+    fn advance_closing_links(&mut self, now: Instant) {
+        let mut index = 0;
+        while index < self.closing_links.len() {
+            if self.advance_closing_link(index, now) {
+                self.closing_links.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Sends the next due LINKCLOSE copy; `true` once the Link is released.
+    fn advance_closing_link(&mut self, index: usize, now: Instant) -> bool {
+        let closing = &mut self.closing_links[index];
+        match closing.outgoing.as_mut() {
+            Some(state) => {
+                // The call is over; nothing that arrives on it matters.
+                while state.event_rx.try_recv().is_ok() {}
+                if let Some(endpoint) = state.endpoint.as_mut() {
+                    while endpoint.lifecycle_rx.try_recv().is_ok() {}
+                }
+            }
+            None => {
+                // The peer's own LINKCLOSE, or a failure, closed it already.
+                if self
+                    .manager
+                    .get_link(&closing.link_id)
+                    .is_none_or(|link| link.state == LinkState::Closed)
+                {
+                    return true;
+                }
+            }
+        }
+        let Some(delay) = LINK_CLOSE_REPEATS.get(closing.repeats_sent) else {
+            return true;
+        };
+        if now.saturating_duration_since(closing.since) < *delay {
+            return false;
+        }
+        if closing.repeats_sent + 1 < LINK_CLOSE_REPEATS.len() {
+            let repeat = prepare_packed_link_endpoint_send(closing.packet.clone(), closing.role);
+            return match self.transport_tx.try_send(repeat.message) {
+                Ok(()) => {
+                    closing.repeats_sent += 1;
+                    false
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => false,
+                Err(mpsc::error::TrySendError::Closed(_)) => true,
+            };
+        }
+        match closing.role {
+            LinkEndpointRole::Initiator => {
+                let last = prepare_packed_link_endpoint_final_send(
+                    closing.packet.clone(),
+                    LinkEndpointRole::Initiator,
+                );
+                !matches!(
+                    self.transport_tx.try_send(last.message),
+                    Err(mpsc::error::TrySendError::Full(_))
+                )
+            }
+            LinkEndpointRole::Responder => {
+                let link_id = closing.link_id;
+                self.manager
+                    .close_link(link_id, CloseReason::DestinationClosed, true);
+                true
+            }
+        }
+    }
+
+    /// Releases every closing Link now, with its last LINKCLOSE.
+    fn finish_closing_links(&mut self) {
+        for closing in std::mem::take(&mut self.closing_links) {
+            match closing.role {
+                LinkEndpointRole::Initiator => {
+                    let last = prepare_packed_link_endpoint_final_send(
+                        closing.packet,
+                        LinkEndpointRole::Initiator,
+                    );
+                    let _ = self.transport_tx.try_send(last.message);
+                }
+                LinkEndpointRole::Responder => {
+                    self.manager
+                        .close_link(closing.link_id, CloseReason::DestinationClosed, true);
+                }
+            }
+        }
     }
 
     fn queue_prepared_control(
