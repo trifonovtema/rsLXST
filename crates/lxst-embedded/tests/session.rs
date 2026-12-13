@@ -401,7 +401,7 @@ fn configured_call_times_replace_the_python_defaults() {
 }
 
 #[test]
-fn caller_keeps_call_past_wait_time_when_callee_established_is_lost() {
+fn caller_takes_media_and_keeps_call_when_callee_established_is_lost() {
     let mut session = Session::new(CallRole::Outgoing, config(), 0).unwrap();
     session.link_established();
     session.peer_verified(1);
@@ -410,9 +410,12 @@ fn caller_keeps_call_past_wait_time_when_callee_established_is_lost() {
     }
     session.audio_ready(session.audio_generation(), true);
     assert_eq!(session.status(), Status::Established);
-    assert!(!session.media_ready());
+    // Ratspeak fork: a caller takes media once it reports ESTABLISHED; the
+    // callee's own ESTABLISHED may come late over a radio, or never.
+    assert!(session.media_ready());
     session.tick(70_001);
     assert_eq!(session.ended(), None);
+    assert!(session.media_ready());
     session.receive_signal(Status::Established.into(), 70_002);
     assert!(session.media_ready());
 }

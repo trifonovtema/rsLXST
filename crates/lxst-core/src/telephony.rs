@@ -169,11 +169,15 @@ mod tests {
                 TelephonyAction::ResetDialingPipelines,
                 TelephonyAction::OpenAudioPipelines,
                 TelephonyAction::SendSignal(Signal::from(SignallingStatus::Established)),
+                TelephonyAction::StartAudioPipelines,
             ]
         );
+        assert!(call.audio_started());
         assert_eq!(
             call.receive_signal(Signal::from(SignallingStatus::Established)),
-            vec![TelephonyAction::StartAudioPipelines]
+            vec![TelephonyAction::IgnoreSignal(Signal::from(
+                SignallingStatus::Established
+            ))]
         );
         assert_eq!(call.status(), SignallingStatus::Established);
     }
@@ -207,16 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn caller_is_established_after_connecting_and_starts_audio_on_callee_established() {
+    fn caller_starts_audio_on_connecting_and_ignores_the_callee_established() {
         let mut call = TelephonyCall::outgoing(None);
         call.receive_signal(Signal::from(SignallingStatus::Available));
         call.receive_signal(Signal::from(SignallingStatus::Ringing));
+        assert!(!call.audio_started());
         call.receive_signal(Signal::from(SignallingStatus::Connecting));
+        // Ratspeak fork: ESTABLISHED and audio together, so a caller whose
+        // callee's ESTABLISHED is late or lost still talks and hears.
         assert_eq!(call.status(), SignallingStatus::Established);
-        assert_eq!(
-            call.receive_signal(Signal::from(SignallingStatus::Established)),
-            vec![TelephonyAction::StartAudioPipelines]
-        );
+        assert!(call.audio_started());
         assert_eq!(
             call.receive_signal(Signal::from(SignallingStatus::Established)),
             vec![TelephonyAction::IgnoreSignal(Signal::from(

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Ratspeak fork
+
+- A caller starts its audio when the callee's CONNECTING arrives, together with its own ESTABLISHED, instead of waiting for the callee's ESTABLISHED. Over a slow radio that packet came a few hundred milliseconds later, so audio streams a host started on the ESTABLISHED snapshot were refused and the caller stayed mute and deaf; a lost one did the same for the whole call. The wire is unchanged.
+
 ## 0.4.0 - 2026-11-13
 
 ### Added

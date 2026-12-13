@@ -201,6 +201,16 @@ impl CallState {
                     // Python's caller signals ESTABLISHED once its pipelines are open,
                     // which makes its own call status ESTABLISHED.
                     self.push_status_signal(SignallingStatus::Established, &mut actions);
+                    // Ratspeak fork: the caller also starts its pipelines now.
+                    // Python waits for the callee's own ESTABLISHED, but the
+                    // callee started its pipelines before it sent CONNECTING,
+                    // and that second packet may arrive much later (a LoRa
+                    // radio carries one packet at a time) or not at all. A
+                    // caller that already reports ESTABLISHED must take audio,
+                    // or it stays mute and deaf for the whole call. The callee's
+                    // late ESTABLISHED is ignored below. The wire is unchanged.
+                    self.pipelines_started = true;
+                    actions.push(TelephonyAction::StartAudioPipelines);
                 }
                 actions
             }

@@ -748,18 +748,21 @@ fn outgoing_signalling_from_lxst_packets_drives_call_setup() {
                 link_id,
                 signal: Signal::from(SignallingStatus::Established),
             },
+            TelephonyCommand::StartAudioPipelines { link_id },
         ]
     );
 
+    // Ratspeak fork: the caller started its audio on CONNECTING.
     let established = core
         .accept_lxst_plaintext(
             link_id,
             &packet([Signal::from(SignallingStatus::Established)]),
         )
         .unwrap();
-    assert_eq!(
-        established.commands,
-        vec![TelephonyCommand::StartAudioPipelines { link_id }]
+    assert!(
+        !established
+            .commands
+            .contains(&TelephonyCommand::StartAudioPipelines { link_id })
     );
     assert_eq!(
         core.active_call().unwrap().call.status(),
@@ -4821,4 +4824,136 @@ async fn answer_no_link_cost(
     response_tx
         .send(TransportQueryResponse::IntResult(-1))
         .unwrap();
+}
+
+// Ratspeak fork: over a LoRa radio the callee's CONNECTING and ESTABLISHED
+// arrive one packet apart, or ESTABLISHED never does. The caller already
+// reports ESTABLISHED after CONNECTING, so a host starts its audio streams
+// then; they must carry media both ways from that moment.
+#[tokio::test]
+async fn caller_streams_started_after_connecting_carry_media_when_callee_established_is_late_or_lost()
+ {
+    use std::sync::Arc;
+    let profile = Profile::BandwidthUltraLow;
+    for callee_established_arrives in [true, false] {
+        let (sender, remote) = active_link_pair();
+        let link_id = sender.link_id;
+        let (transport_tx, mut transport) = mpsc::channel(32);
+        let mut endpoint = TelephonyRnsEndpoint::register(transport_tx, &Identity::new()).unwrap();
+        let _listener_registration = transport.try_recv().unwrap();
+        let (incoming, event_rx) = mpsc::channel(4);
+        endpoint.outgoing_links.insert(
+            link_id,
+            OutgoingLinkState {
+                link: sender,
+                event_rx,
+                endpoint: None,
+            },
+        );
+        let mut core = TelephonyRuntimeCore::new();
+        core.start_outgoing_call(link_id, identity(0x96), Some(profile))
+            .unwrap();
+        for status in [
+            SignallingStatus::Available,
+            SignallingStatus::Ringing,
+            SignallingStatus::Connecting,
+        ] {
+            core.accept_lxst_plaintext(link_id, &packet([Signal::from(status)]))
+                .unwrap();
+        }
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (event_tx, mut events) = mpsc::channel(32);
+        let mut service = TelephonyService::new(endpoint, core, control_rx, event_tx);
+        let snapshot = service.core.snapshot().active_call.unwrap();
+        assert_eq!(snapshot.status, SignallingStatus::Established);
+        assert!(service.core.active_call().unwrap().call.audio_started());
+
+        let gate = Arc::new(AudioTransmitGate::new());
+        let (source, frames) = mpsc::channel(4);
+        assert!(
+            service
+                .handle_control(TelephonyControl::StartAudioStream {
+                    link_id,
+                    profile,
+                    frames,
+                    gate: Some(gate.clone()),
+                })
+                .await
+        );
+        let (sink, mut output) = mpsc::channel(4);
+        assert!(
+            service
+                .handle_control(TelephonyControl::StartAudioReceiveStream { frames: sink })
+                .await
+        );
+        let started = collect_ready_service_events(&mut events);
+        assert!(
+            !started
+                .iter()
+                .any(|event| matches!(event, TelephonyServiceEvent::Error { .. })),
+            "{started:?}"
+        );
+
+        if callee_established_arrives {
+            let encrypted = remote
+                .encrypt(&packet([Signal::from(SignallingStatus::Established)]))
+                .unwrap();
+            incoming
+                .try_send(DestinationEvent::InboundPacket {
+                    interface_owner: None,
+                    raw: Bytes::from(link_data_packet(
+                        link_id,
+                        rns_wire::context::PacketContext::None,
+                        &encrypted,
+                    )),
+                    interface_id: 1,
+                    metrics: PacketMetrics::default(),
+                })
+                .unwrap();
+            assert!(service.drive_ready().await);
+            let _ = collect_ready_service_events(&mut events);
+        }
+
+        // A press sends speech (the press itself drops what was queued before it).
+        assert!(gate.update(1, true));
+        assert!(service.pump_opus_stream().await);
+        source
+            .try_send(synthetic_frame_for_profile(profile))
+            .unwrap();
+        assert!(service.pump_opus_stream().await);
+        assert!(
+            collect_ready_service_events(&mut events)
+                .iter()
+                .any(|event| matches!(event, TelephonyServiceEvent::MediaSent { packets: 1, .. }))
+        );
+        let (_, sent) = take_outbound(&mut transport);
+        let sent = LxstPacket::decode(&remote.decrypt(&sent).unwrap()).unwrap();
+        assert_eq!(sent.frames[0].codec, CodecKind::Codec2);
+
+        // The callee's speech plays.
+        let mut encoder = media::AudioEncoder::new(profile).unwrap();
+        let frame = encoder
+            .encode_frame(&synthetic_frame_for_profile(profile))
+            .unwrap();
+        let encrypted = remote
+            .encrypt(&LxstPacket::frame(frame).encode().unwrap())
+            .unwrap();
+        incoming
+            .try_send(DestinationEvent::InboundPacket {
+                interface_owner: None,
+                raw: Bytes::from(link_data_packet(
+                    link_id,
+                    rns_wire::context::PacketContext::None,
+                    &encrypted,
+                )),
+                interface_id: 1,
+                metrics: PacketMetrics::default(),
+            })
+            .unwrap();
+        assert!(service.drive_ready().await);
+        assert_eq!(
+            output.try_recv().unwrap().sample_frames(),
+            profile.sample_frames_per_packet()
+        );
+    }
 }
