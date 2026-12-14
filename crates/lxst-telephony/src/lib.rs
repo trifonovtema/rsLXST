@@ -63,8 +63,10 @@ const TELEPHONY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// releases the Link endpoint. Reticulum does not acknowledge a LINKCLOSE, and
 /// over a half-duplex LoRa radio one copy is easily lost while the peer
 /// transmits; the peer then keeps the call for minutes, until its Link goes
-/// stale. A copy after the first is harmless: the peer already closed the
-/// Link, or drops a packet it has seen.
+/// stale. Each copy is encrypted afresh (a new IV, so a new packet hash): a
+/// relay that forwarded one copy would drop a byte-identical one as a
+/// duplicate. A copy after the first is harmless: the peer already closed the
+/// Link and drops it as one for an unknown Link.
 const LINK_CLOSE_REPEATS: [Duration; 2] =
     [Duration::from_millis(1_000), Duration::from_millis(2_500)];
 
@@ -2701,12 +2703,15 @@ pub struct TelephonyRnsEndpoint {
 struct ClosingLink {
     link_id: LinkId,
     role: LinkEndpointRole,
-    packet: lxst_rns::PackedLinkPacket,
     since: Instant,
     repeats_sent: usize,
     /// An initiator Link keeps its channels until the endpoint is released;
     /// a responder Link stays with the `LinkManager`.
     outgoing: Option<OutgoingLinkState>,
+    /// The transport's answers to the initiator's copies not yet seen.
+    results: Vec<oneshot::Receiver<LinkEndpointSendResult>>,
+    /// The initiator's last copy, which releases the endpoint, went out.
+    final_sent: bool,
 }
 
 struct OutgoingLinkAttempt {
@@ -3766,29 +3771,26 @@ impl TelephonyRnsEndpoint {
             LinkEndpointRole::Responder => self.manager.get_link(&link_id),
             LinkEndpointRole::Initiator => self.outgoing_links.get(&link_id).map(|s| &s.link),
         };
-        let Some(link) = link.filter(|link| link.state != LinkState::Closed) else {
+        let Some(packet) = link
+            .filter(|link| link.state != LinkState::Closed)
+            .and_then(|link| link_close_packet(link, link_id))
+        else {
             return false;
         };
-        // The LINKCLOSE of `Link::teardown`: the Link ID sealed with its key.
-        let Ok(encrypted) = link.encrypt(&link_id) else {
-            return false;
-        };
-        let packet = pack_link_context_packet(
-            link_id,
-            rns_wire::context::PacketContext::LinkClose,
-            encrypted,
-        );
         let encrypted_len = packed_payload_len(&packet);
-        let first = prepare_packed_link_endpoint_send(packet.clone(), role);
+        let first = prepare_packed_link_endpoint_send(packet, role);
+        // A responder's copies take the path of the manager's own teardown
+        // (straight to the transport), without its overflow queue: when the
+        // queue is full the caller falls back to that teardown.
         if self.transport_tx.try_send(first.message).is_err() {
             return false;
         }
-        let outgoing = match role {
+        let (outgoing, results) = match role {
             LinkEndpointRole::Responder => {
                 if let Some(link) = self.manager.get_link_mut(&link_id) {
                     link.record_tx(encrypted_len);
                 }
-                None
+                (None, Vec::new())
             }
             LinkEndpointRole::Initiator => {
                 let mut state = self.outgoing_links.remove(&link_id);
@@ -3803,16 +3805,17 @@ impl TelephonyRnsEndpoint {
                 self.pending_media_results
                     .retain(|pending| pending.link_id != link_id);
                 self.media_drops.remove(&link_id);
-                state
+                (state, vec![first.result_rx])
             }
         };
         self.closing_links.push(ClosingLink {
             link_id,
             role,
-            packet,
             since: Instant::now(),
             repeats_sent: 0,
             outgoing,
+            results,
+            final_sent: false,
         });
         true
     }
@@ -3831,74 +3834,138 @@ impl TelephonyRnsEndpoint {
     /// Sends the next due LINKCLOSE copy; `true` once the Link is released.
     fn advance_closing_link(&mut self, index: usize, now: Instant) -> bool {
         let closing = &mut self.closing_links[index];
-        match closing.outgoing.as_mut() {
-            Some(state) => {
-                // The call is over; nothing that arrives on it matters.
-                while state.event_rx.try_recv().is_ok() {}
-                if let Some(endpoint) = state.endpoint.as_mut() {
-                    while endpoint.lifecycle_rx.try_recv().is_ok() {}
-                }
-            }
-            None => {
-                // The peer's own LINKCLOSE, or a failure, closed it already.
-                if self
-                    .manager
-                    .get_link(&closing.link_id)
-                    .is_none_or(|link| link.state == LinkState::Closed)
-                {
+        let link_id = closing.link_id;
+        if let Some(state) = closing.outgoing.as_mut() {
+            // The transport ended the endpoint (or refused a copy), or the
+            // peer's own LINKCLOSE arrived: no copy can or need go out. The
+            // binding and the temporary destination are released here.
+            let mut ended = false;
+            closing
+                .results
+                .retain_mut(|result| match result.try_recv() {
+                    Ok(LinkEndpointSendResult::Sent | LinkEndpointSendResult::Queued { .. }) => {
+                        false
+                    }
+                    Ok(_) | Err(oneshot::error::TryRecvError::Closed) => {
+                        ended = true;
+                        false
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => true,
+                });
+            if closing.final_sent {
+                // The last copy releases the endpoint itself once admitted.
+                if ended {
+                    let _ = self.finish_outgoing_link_locally(link_id, true);
                     return true;
                 }
+                return closing.results.is_empty();
             }
+            while let Ok(event) = state.event_rx.try_recv() {
+                match event {
+                    DestinationEvent::LinkClosed { link_id: closed } if closed == link_id => {
+                        ended = true;
+                    }
+                    DestinationEvent::InboundPacket { raw, .. } => {
+                        ended |= peer_link_close(&mut state.link, link_id, &raw);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(endpoint) = state.endpoint.as_mut()
+                && matches!(
+                    endpoint.lifecycle_rx.try_recv(),
+                    Ok(_) | Err(mpsc::error::TryRecvError::Disconnected)
+                )
+            {
+                ended = true;
+            }
+            if ended {
+                let _ = self.finish_outgoing_link_locally(link_id, true);
+                return true;
+            }
+        } else if self
+            .manager
+            .get_link(&link_id)
+            .is_none_or(|link| link.state == LinkState::Closed)
+        {
+            // The peer's own LINKCLOSE, or a failure, closed it already.
+            return true;
         }
+
+        let closing = &mut self.closing_links[index];
         let Some(delay) = LINK_CLOSE_REPEATS.get(closing.repeats_sent) else {
             return true;
         };
         if now.saturating_duration_since(closing.since) < *delay {
             return false;
         }
-        if closing.repeats_sent + 1 < LINK_CLOSE_REPEATS.len() {
-            let repeat = prepare_packed_link_endpoint_send(closing.packet.clone(), closing.role);
-            return match self.transport_tx.try_send(repeat.message) {
-                Ok(()) => {
-                    closing.repeats_sent += 1;
-                    false
+        let last = closing.repeats_sent + 1 == LINK_CLOSE_REPEATS.len();
+        if last && closing.role == LinkEndpointRole::Responder {
+            // The manager's own teardown is the last copy, freshly encrypted.
+            self.manager
+                .close_link(link_id, CloseReason::DestinationClosed, true);
+            return true;
+        }
+        let link = match closing.outgoing.as_ref() {
+            Some(state) => Some(&state.link),
+            None => self.manager.get_link(&link_id),
+        };
+        let Some(packet) = link.and_then(|link| link_close_packet(link, link_id)) else {
+            if closing.outgoing.is_some() {
+                let _ = self.finish_outgoing_link_locally(link_id, true);
+            }
+            return true;
+        };
+        let encrypted_len = packed_payload_len(&packet);
+        let copy = if last {
+            prepare_packed_link_endpoint_final_send(packet, closing.role)
+        } else {
+            prepare_packed_link_endpoint_send(packet, closing.role)
+        };
+        match self.transport_tx.try_send(copy.message) {
+            Ok(()) => {}
+            // Retried on the next tick.
+            Err(mpsc::error::TrySendError::Full(_)) => return false,
+            Err(mpsc::error::TrySendError::Closed(_)) => return true,
+        }
+        let closing = &mut self.closing_links[index];
+        closing.repeats_sent += 1;
+        match closing.outgoing.as_mut() {
+            Some(state) => {
+                state.link.record_tx(encrypted_len);
+                closing.results.push(copy.result_rx);
+                closing.final_sent = last;
+            }
+            None => {
+                if let Some(link) = self.manager.get_link_mut(&link_id) {
+                    link.record_tx(encrypted_len);
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => false,
-                Err(mpsc::error::TrySendError::Closed(_)) => true,
-            };
-        }
-        match closing.role {
-            LinkEndpointRole::Initiator => {
-                let last = prepare_packed_link_endpoint_final_send(
-                    closing.packet.clone(),
-                    LinkEndpointRole::Initiator,
-                );
-                !matches!(
-                    self.transport_tx.try_send(last.message),
-                    Err(mpsc::error::TrySendError::Full(_))
-                )
-            }
-            LinkEndpointRole::Responder => {
-                let link_id = closing.link_id;
-                self.manager
-                    .close_link(link_id, CloseReason::DestinationClosed, true);
-                true
             }
         }
+        false
     }
 
     /// Releases every closing Link now, with its last LINKCLOSE.
     fn finish_closing_links(&mut self) {
         for closing in std::mem::take(&mut self.closing_links) {
-            match closing.role {
-                LinkEndpointRole::Initiator => {
-                    let last = prepare_packed_link_endpoint_final_send(
-                        closing.packet,
-                        LinkEndpointRole::Initiator,
-                    );
-                    let _ = self.transport_tx.try_send(last.message);
+            match (closing.role, closing.outgoing) {
+                (LinkEndpointRole::Initiator, Some(state)) => {
+                    if closing.final_sent {
+                        continue;
+                    }
+                    let sent =
+                        link_close_packet(&state.link, closing.link_id).is_some_and(|packet| {
+                            let last = prepare_packed_link_endpoint_final_send(
+                                packet,
+                                LinkEndpointRole::Initiator,
+                            );
+                            self.transport_tx.try_send(last.message).is_ok()
+                        });
+                    if !sent {
+                        let _ = self.finish_outgoing_link_locally(closing.link_id, true);
+                    }
                 }
-                LinkEndpointRole::Responder => {
+                _ => {
                     self.manager
                         .close_link(closing.link_id, CloseReason::DestinationClosed, true);
                 }
@@ -4225,6 +4292,29 @@ fn prepare_link_context_send(
     encrypted: Vec<u8>,
 ) -> PreparedLinkEndpointSend {
     prepare_packed_link_endpoint_send(pack_link_context_packet(link_id, context, encrypted), role)
+}
+
+/// Ratspeak fork: a LINKCLOSE for the Link, as `Link::teardown` makes it (the
+/// Link ID sealed with its key), encrypted afresh each time.
+fn link_close_packet(link: &Link, link_id: LinkId) -> Option<lxst_rns::PackedLinkPacket> {
+    let encrypted = link.encrypt(&link_id).ok()?;
+    Some(pack_link_context_packet(
+        link_id,
+        rns_wire::context::PacketContext::LinkClose,
+        encrypted,
+    ))
+}
+
+/// Ratspeak fork: whether `raw` is the peer's authenticated LINKCLOSE for
+/// this Link; it closes `link`.
+fn peer_link_close(link: &mut Link, link_id: LinkId, raw: &[u8]) -> bool {
+    let Ok((header, offset)) = rns_wire::header::PacketHeader::unpack(raw) else {
+        return false;
+    };
+    header.destination_hash == link_id
+        && header.context == rns_wire::context::PacketContext::LinkClose
+        && raw.len() > offset
+        && link.receive_teardown(&raw[offset..])
 }
 
 fn pack_link_context_packet(

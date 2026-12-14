@@ -4113,12 +4113,13 @@ fn outgoing_teardown_repeats_link_close_and_releases_the_endpoint_with_the_last(
         link_id: id,
         role: LinkEndpointRole::Initiator,
         request: first,
-        ..
+        result_tx,
     } = transport_rx.try_recv().unwrap()
     else {
         panic!("expected a LINKCLOSE that keeps the endpoint");
     };
     assert_eq!(id, link_id);
+    result_tx.send(LinkEndpointSendResult::Sent).unwrap();
     let (header, offset) = rns_wire::header::PacketHeader::unpack(&first.raw).unwrap();
     assert_eq!(header.context, rns_wire::context::PacketContext::LinkClose);
     assert!(endpoint.outgoing_links.is_empty(), "the call is over");
@@ -4151,31 +4152,208 @@ fn outgoing_teardown_repeats_link_close_and_releases_the_endpoint_with_the_last(
     assert!(transport_rx.try_recv().is_err());
     endpoint.advance_closing_links(since + Duration::from_millis(1_000));
     let TransportMessage::SendLinkEndpoint {
-        request: second, ..
+        request: second,
+        result_tx,
+        ..
     } = transport_rx.try_recv().unwrap()
     else {
         panic!("expected the second LINKCLOSE");
     };
-    assert_eq!(second.raw, first.raw);
+    result_tx
+        .send(LinkEndpointSendResult::Queued { depth: 1 })
+        .unwrap();
     endpoint.advance_closing_links(since + Duration::from_millis(2_499));
     assert!(transport_rx.try_recv().is_err());
     endpoint.advance_closing_links(since + Duration::from_millis(2_500));
     let TransportMessage::SendLinkEndpointAndUnbind {
         role: LinkEndpointRole::Initiator,
         request: last,
+        result_tx,
         ..
     } = transport_rx.try_recv().unwrap()
     else {
         panic!("expected the last LINKCLOSE to release the endpoint");
     };
-    assert_eq!(last.raw, first.raw);
+    // It is done once the transport admits the last copy.
+    assert_eq!(endpoint.closing_links.len(), 1);
+    result_tx.send(LinkEndpointSendResult::Sent).unwrap();
+    endpoint.advance_closing_links(since + Duration::from_millis(2_600));
     assert!(endpoint.closing_links.is_empty());
     endpoint.advance_closing_links(since + Duration::from_secs(10));
     assert!(transport_rx.try_recv().is_err());
 
-    // Any copy closes the peer's Link.
-    assert!(receiver.receive_teardown(&first.raw[offset..]));
+    // Each copy is encrypted afresh, so a relay that forwarded one does not
+    // drop the next as a duplicate; each is a valid LINKCLOSE for the peer.
+    assert_link_close_copies_differ(&[&first, &second, &last], &receiver, link_id);
+    assert!(receiver.receive_teardown(&last.raw[offset..]));
     assert_eq!(receiver.state, LinkState::Closed);
+}
+
+fn assert_link_close_copies_differ(copies: &[&OutboundRequest], peer: &Link, link_id: LinkId) {
+    for (index, copy) in copies.iter().enumerate() {
+        let (header, offset) = rns_wire::header::PacketHeader::unpack(&copy.raw).unwrap();
+        assert_eq!(header.context, rns_wire::context::PacketContext::LinkClose);
+        assert_eq!(peer.decrypt(&copy.raw[offset..]).unwrap(), link_id);
+        let hash = rns_wire::hash::packet_hash(&copy.raw, header.flags.header_type);
+        for other in &copies[..index] {
+            assert_ne!(
+                rns_wire::hash::packet_hash(&other.raw, header.flags.header_type),
+                hash,
+                "a repeat must not be a duplicate"
+            );
+        }
+    }
+}
+
+// Ratspeak fork: the transport ended the endpoint while it was closing; the
+// binding and the temporary destination are still released.
+#[test]
+fn a_closing_outgoing_link_whose_endpoint_ended_releases_its_destination() {
+    let (sender, _receiver) = active_link_pair();
+    let link_id = sender.link_id;
+    let (transport_tx, mut transport_rx) = mpsc::channel(8);
+    let mut endpoint = TelephonyRnsEndpoint::register(transport_tx, &Identity::new()).unwrap();
+    let _registration = transport_rx.try_recv().unwrap();
+    let (_event_tx, event_rx) = mpsc::channel(1);
+    endpoint.outgoing_links.insert(
+        link_id,
+        OutgoingLinkState {
+            link: sender,
+            event_rx,
+            endpoint: None,
+        },
+    );
+    endpoint
+        .execute_command(&TelephonyCommand::TeardownLink { link_id })
+        .unwrap();
+    let TransportMessage::SendLinkEndpoint { result_tx, .. } = transport_rx.try_recv().unwrap()
+    else {
+        panic!("expected the first LINKCLOSE");
+    };
+    result_tx.send(LinkEndpointSendResult::NotBound).unwrap();
+    let since = endpoint.closing_links[0].since;
+    endpoint.advance_closing_links(since + Duration::from_millis(10));
+    assert!(endpoint.closing_links.is_empty(), "no repeats");
+    assert_outgoing_link_released(&mut transport_rx, link_id);
+}
+
+// Ratspeak fork: a last copy the transport refuses still releases the Link.
+#[test]
+fn a_refused_last_link_close_still_releases_the_destination() {
+    let (sender, _receiver) = active_link_pair();
+    let link_id = sender.link_id;
+    let (transport_tx, mut transport_rx) = mpsc::channel(8);
+    let mut endpoint = TelephonyRnsEndpoint::register(transport_tx, &Identity::new()).unwrap();
+    let _registration = transport_rx.try_recv().unwrap();
+    let (_event_tx, event_rx) = mpsc::channel(1);
+    endpoint.outgoing_links.insert(
+        link_id,
+        OutgoingLinkState {
+            link: sender,
+            event_rx,
+            endpoint: None,
+        },
+    );
+    endpoint
+        .execute_command(&TelephonyCommand::TeardownLink { link_id })
+        .unwrap();
+    let since = endpoint.closing_links[0].since;
+    let mut results = Vec::new();
+    for at in [0, 1_000, 2_500] {
+        endpoint.advance_closing_links(since + Duration::from_millis(at));
+        match transport_rx.try_recv().unwrap() {
+            TransportMessage::SendLinkEndpoint { result_tx, .. }
+            | TransportMessage::SendLinkEndpointAndUnbind { result_tx, .. } => {
+                results.push(result_tx)
+            }
+            other => panic!("expected a LINKCLOSE, got {other:?}"),
+        }
+    }
+    let last = results.pop().unwrap();
+    for result in results {
+        result.send(LinkEndpointSendResult::Sent).unwrap();
+    }
+    last.send(LinkEndpointSendResult::NotBound).unwrap();
+    endpoint.advance_closing_links(since + Duration::from_millis(2_600));
+    assert!(endpoint.closing_links.is_empty());
+    assert_outgoing_link_released(&mut transport_rx, link_id);
+}
+
+fn assert_outgoing_link_released(rx: &mut mpsc::Receiver<TransportMessage>, link_id: LinkId) {
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        TransportMessage::UnbindLinkEndpoint {
+            link_id: id,
+            role: LinkEndpointRole::Initiator,
+            ..
+        } if id == link_id
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        TransportMessage::DeregisterDestination { hash } if hash == link_id
+    ));
+    assert!(rx.try_recv().is_err());
+}
+
+// Ratspeak fork: the peer's own LINKCLOSE while closing stops the repeats.
+#[test]
+fn a_closing_outgoing_link_closed_by_the_peer_stops_repeating() {
+    let (sender, mut receiver) = active_link_pair();
+    let link_id = sender.link_id;
+    let (transport_tx, mut transport_rx) = mpsc::channel(8);
+    let mut endpoint = TelephonyRnsEndpoint::register(transport_tx, &Identity::new()).unwrap();
+    let _registration = transport_rx.try_recv().unwrap();
+    let (event_tx, event_rx) = mpsc::channel(4);
+    endpoint.outgoing_links.insert(
+        link_id,
+        OutgoingLinkState {
+            link: sender,
+            event_rx,
+            endpoint: None,
+        },
+    );
+    endpoint
+        .execute_command(&TelephonyCommand::TeardownLink { link_id })
+        .unwrap();
+    let TransportMessage::SendLinkEndpoint { result_tx, .. } = transport_rx.try_recv().unwrap()
+    else {
+        panic!("expected the first LINKCLOSE");
+    };
+    result_tx.send(LinkEndpointSendResult::Sent).unwrap();
+    // A forged LINKCLOSE is not the peer's.
+    event_tx
+        .try_send(DestinationEvent::InboundPacket {
+            interface_owner: None,
+            raw: Bytes::from(link_data_packet(
+                link_id,
+                rns_wire::context::PacketContext::LinkClose,
+                &[0; 48],
+            )),
+            interface_id: 1,
+            metrics: PacketMetrics::default(),
+        })
+        .unwrap();
+    let since = endpoint.closing_links[0].since;
+    endpoint.advance_closing_links(since + Duration::from_millis(10));
+    assert_eq!(endpoint.closing_links.len(), 1);
+    assert!(transport_rx.try_recv().is_err());
+
+    let close = receiver.teardown(CloseReason::InitiatorClosed).unwrap();
+    event_tx
+        .try_send(DestinationEvent::InboundPacket {
+            interface_owner: None,
+            raw: Bytes::from(link_data_packet(
+                link_id,
+                rns_wire::context::PacketContext::LinkClose,
+                &close,
+            )),
+            interface_id: 1,
+            metrics: PacketMetrics::default(),
+        })
+        .unwrap();
+    endpoint.advance_closing_links(since + Duration::from_millis(20));
+    assert!(endpoint.closing_links.is_empty(), "no repeats");
+    assert_outgoing_link_released(&mut transport_rx, link_id);
 }
 
 /// Ratspeak fork: an endpoint with one established responder Link, and the
@@ -4318,19 +4496,17 @@ fn responder_teardown_repeats_link_close_until_the_manager_releases_the_link() {
     else {
         panic!("expected the second LINKCLOSE");
     };
-    assert_eq!(second.raw, first.raw);
     endpoint.advance_closing_links(since + Duration::from_millis(2_500));
-    let (last_header, last_data) = take_outbound(&mut transport_rx);
-    assert_eq!(
-        last_header.context,
-        rns_wire::context::PacketContext::LinkClose
-    );
+    let message = transport_rx.try_recv().unwrap();
+    let TransportMessage::SendLinkEndpointAndUnbind { request: last, .. } = &message else {
+        panic!("expected the manager's own LINKCLOSE, releasing the endpoint");
+    };
     assert!(endpoint.manager.get_link(&link_id).is_none());
     assert!(endpoint.closing_links.is_empty());
 
-    // Every copy is a valid LINKCLOSE for the peer.
-    assert_eq!(initiator.decrypt(&first.raw[offset..]).unwrap(), link_id);
-    assert!(initiator.receive_teardown(&last_data));
+    // Each copy is encrypted afresh, and each is a valid LINKCLOSE.
+    assert_link_close_copies_differ(&[&first, &second, last], &initiator, link_id);
+    assert!(initiator.receive_teardown(&last.raw[offset..]));
 }
 
 #[test]
@@ -4347,14 +4523,11 @@ fn a_closing_responder_link_closed_by_the_peer_stops_repeating() {
     endpoint.closing_links.push(ClosingLink {
         link_id,
         role: LinkEndpointRole::Responder,
-        packet: pack_link_context_packet(
-            link_id,
-            rns_wire::context::PacketContext::LinkClose,
-            vec![0; 32],
-        ),
         since: Instant::now(),
         repeats_sent: 0,
         outgoing: None,
+        results: Vec::new(),
+        final_sent: false,
     });
     packet_tx.send((vec![0x80], link_id)).unwrap();
     assert_eq!(endpoint.try_recv_link_event().unwrap(), None);
