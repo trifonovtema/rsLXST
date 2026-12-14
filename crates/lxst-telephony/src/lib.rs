@@ -1112,26 +1112,35 @@ impl Default for TelephonyServiceChannelConfig {
 /// Link closed, for telling "the peer hung up" from "the connection was
 /// lost". A clone shares the record with the service.
 #[derive(Clone, Debug, Default)]
-pub struct CallLinkCloses(std::sync::Arc<std::sync::Mutex<HashMap<LinkId, bool>>>);
+pub struct CallLinkCloses(std::sync::Arc<std::sync::Mutex<HashMap<LinkId, CallLinkClose>>>);
+
+/// Ratspeak fork: who closed the Link of a call that ended from the other
+/// side ([`CallLinkCloses::take`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallLinkClose {
+    /// The peer's authenticated LINKCLOSE arrived: the peer hung up.
+    PeerClosed,
+    /// Reticulum closed the Link itself: it went stale, its interface went
+    /// away, or a send on it failed.
+    LinkLost,
+}
 
 impl CallLinkCloses {
     /// For a call whose `CallTerminated { reason: None }` came because its
-    /// Link closed without a local hang-up: `Some(true)` when the peer's
-    /// authenticated LINKCLOSE closed it, `Some(false)` when Reticulum
-    /// closed it (stale, interface gone, failed send). `None` for any other
-    /// end. The answer is recorded before the `CallTerminated` is sent, and
-    /// is forgotten once taken.
-    pub fn take(&self, link_id: LinkId) -> Option<bool> {
+    /// Link closed without a local hang-up, who closed it. `None` for a local
+    /// hang-up or any other end. The answer is recorded before the
+    /// `CallTerminated` is sent, and is forgotten once taken.
+    pub fn take(&self, link_id: LinkId) -> Option<CallLinkClose> {
         self.0.lock().ok()?.remove(&link_id)
     }
 
-    fn record(&self, link_id: LinkId, by_peer: bool) {
+    fn record(&self, link_id: LinkId, close: CallLinkClose) {
         if let Ok(mut closes) = self.0.lock() {
             // Nobody took the old ones; keep the record small.
             if closes.len() >= 64 {
                 closes.clear();
             }
-            closes.insert(link_id, by_peer);
+            closes.insert(link_id, close);
         }
     }
 }
@@ -2231,8 +2240,12 @@ impl TelephonyService {
                             reason: None,
                         } = command
                         {
-                            let by_peer = self.endpoint.take_closed_by_peer(*link_id);
-                            self.call_link_closes.record(*link_id, by_peer);
+                            let close = if self.endpoint.take_closed_by_peer(*link_id) {
+                                CallLinkClose::PeerClosed
+                            } else {
+                                CallLinkClose::LinkLost
+                            };
+                            self.call_link_closes.record(*link_id, close);
                         }
                     }
                     let service_events = service_events_from_commands(&step.step.commands);

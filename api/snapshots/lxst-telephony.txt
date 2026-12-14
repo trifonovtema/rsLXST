@@ -1,4 +1,7 @@
 pub mod lxst_telephony
+pub enum lxst_telephony::CallLinkClose
+pub lxst_telephony::CallLinkClose::LinkLost
+pub lxst_telephony::CallLinkClose::PeerClosed
 pub enum lxst_telephony::CallerAllowPolicy
 pub lxst_telephony::CallerAllowPolicy::All
 pub lxst_telephony::CallerAllowPolicy::List(alloc::vec::Vec<lxst_telephony::IdentityHash>)
@@ -258,7 +261,7 @@ pub fn lxst_telephony::AudioTransmitGate::serial(&self) -> u64
 pub fn lxst_telephony::AudioTransmitGate::update(&self, u64, bool) -> bool
 pub struct lxst_telephony::CallLinkCloses(_)
 impl lxst_telephony::CallLinkCloses
-pub fn lxst_telephony::CallLinkCloses::take(&self, lxst_telephony::LinkId) -> core::option::Option<bool>
+pub fn lxst_telephony::CallLinkCloses::take(&self, lxst_telephony::LinkId) -> core::option::Option<lxst_telephony::CallLinkClose>
 pub struct lxst_telephony::CallerAccessPolicy
 pub lxst_telephony::CallerAccessPolicy::allowed: lxst_telephony::CallerAllowPolicy
 pub lxst_telephony::CallerAccessPolicy::blocked: alloc::vec::Vec<lxst_telephony::IdentityHash>

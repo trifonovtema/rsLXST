@@ -2782,7 +2782,10 @@ async fn telephony_service_stops_media_streams_on_remote_link_close() {
     assert!(service.media.opus_transmit_stream.is_none());
     assert!(service.media.opus_receive_stream.is_none());
     // Ratspeak fork: Reticulum closed the Link, not the peer.
-    assert_eq!(service.call_link_closes().take(link_id), Some(false));
+    assert_eq!(
+        service.call_link_closes().take(link_id),
+        Some(CallLinkClose::LinkLost)
+    );
     assert_eq!(service.call_link_closes().take(link_id), None, "taken once");
 }
 
@@ -5412,7 +5415,11 @@ async fn a_call_ended_by_the_peers_link_close_says_the_peer_closed_it() {
         link_id,
         reason: None,
     }));
-    assert_eq!(closes.take(link_id), Some(true), "the peer closed the Link");
+    assert_eq!(
+        closes.take(link_id),
+        Some(CallLinkClose::PeerClosed),
+        "the peer closed the Link"
+    );
     assert!(!service.endpoint.take_closed_by_peer(link_id), "forgotten");
 }
 
