@@ -5047,6 +5047,52 @@ async fn a_release_mid_packet_sends_the_end_of_the_speech() {
     gate.close();
 }
 
+/// Ratspeak fork: a host queues its tail on every release; only a live
+/// press's release sends it. A press whose lease ran out sends nothing
+/// more, whatever was queued before its release.
+#[tokio::test]
+async fn the_release_of_an_expired_press_sends_nothing_more() {
+    use std::sync::Arc;
+    let profile = Profile::BandwidthUltraLow;
+    let (mut service, _remote, link_id, _incoming, mut events, mut transport) =
+        established_outgoing_service_with_transport(profile, 0x98, 32);
+    let gate = Arc::new(AudioTransmitGate::new());
+    let (source, frames) = mpsc::channel(4);
+    assert!(
+        service
+            .handle_control(TelephonyControl::StartAudioStream {
+                link_id,
+                profile,
+                frames,
+                gate: Some(gate.clone())
+            })
+            .await
+    );
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        TelephonyServiceEvent::AudioTransmitStreamStarted { .. }
+    ));
+    assert!(gate.update(1, true));
+    assert!(service.pump_opus_stream().await);
+    // No renewal: the 750 ms lease runs out.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(!gate.allows());
+    // Queued before the release, and before the pump saw it.
+    source.try_send(synthetic_8k_frame(960)).unwrap();
+    assert!(gate.update(2, false));
+    assert!(!gate.released());
+    assert!(service.pump_opus_stream().await);
+    assert!(
+        transport.try_recv().is_err(),
+        "nothing after an expired press"
+    );
+    // Queued after the pump saw the release.
+    source.try_send(synthetic_8k_frame(960)).unwrap();
+    assert!(service.pump_opus_stream().await);
+    assert!(transport.try_recv().is_err());
+    gate.close();
+}
+
 fn upstream_media_vectors() -> serde_json::Value {
     let vectors: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/media_vectors.json")).unwrap();

@@ -71,6 +71,9 @@ existing Opus event stream is unchanged. Standard ULBW uses ten four-byte 700C f
 `SetCodec2Transmit` (Ratspeak fork) sends another Codec2 mode or packet length
 under the negotiated Codec2 profile; the receiver follows each frame's mode
 header and decodes every whole native frame.
+`lxst_codec2::Mode` and `TelephonyControl` are exhaustive enums: the fork's
+new variants are additive for constructors, not for code that matches them
+exhaustively.
 
 `StartAudioStream` binds the exact active Link and optionally shares an
 `AudioTransmitGate` with the local input owner. Renew one press serial while
