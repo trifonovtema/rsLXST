@@ -65,7 +65,9 @@ impl CallState {
         self.answered
     }
 
-    /// Whether audio pipelines were started; a caller only starts them on the callee's ESTABLISHED.
+    /// Whether audio pipelines were started. Ratspeak fork: a caller starts them on the callee's
+    /// CONNECTING, with its own ESTABLISHED, not on the callee's ESTABLISHED (which a slow radio
+    /// delays or loses); a callee starts them when it answers.
     pub const fn audio_started(&self) -> bool {
         self.pipelines_started
     }

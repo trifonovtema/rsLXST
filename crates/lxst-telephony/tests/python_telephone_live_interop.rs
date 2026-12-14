@@ -691,8 +691,8 @@ async fn wait_matching_service_event(
     }
 }
 
-/// A caller is Established once it answers CONNECTING (Telephony.py `signal`),
-/// but takes media only after the callee's ESTABLISHED starts its audio.
+/// A caller is Established once it answers CONNECTING (Telephony.py `signal`).
+/// Ratspeak fork: its audio starts then too, not on the callee's ESTABLISHED.
 async fn wait_caller_audio_started(
     event_rx: &mut mpsc::Receiver<TelephonyServiceEvent>,
     timeout: Duration,
