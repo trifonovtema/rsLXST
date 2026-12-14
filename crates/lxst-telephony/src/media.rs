@@ -11,11 +11,7 @@ struct Native(Box<Codec>);
 impl Codec2Backend for Native {
     type Error = &'static str;
     fn mode(&self) -> Codec2Mode {
-        match self.0.mode() {
-            Mode::Rate1600 => Codec2Mode::Mode1600,
-            Mode::Rate3200 => Codec2Mode::Mode3200,
-            Mode::Rate700C => Codec2Mode::Mode700C,
-        }
+        wire_mode(self.0.mode())
     }
     fn encode_native(&mut self, pcm: &[i16], bytes: &mut [u8]) -> Result<(), Self::Error> {
         self.0
@@ -28,11 +24,109 @@ impl Codec2Backend for Native {
             .map_err(|_| "invalid native frame")
     }
 }
+fn wire_mode(mode: Mode) -> Codec2Mode {
+    match mode {
+        Mode::Rate1600 => Codec2Mode::Mode1600,
+        Mode::Rate3200 => Codec2Mode::Mode3200,
+        Mode::Rate700C => Codec2Mode::Mode700C,
+        Mode::Rate1200 => Codec2Mode::Mode1200,
+        Mode::Rate1300 => Codec2Mode::Mode1300,
+        Mode::Rate1400 => Codec2Mode::Mode1400,
+        Mode::Rate2400 => Codec2Mode::Mode2400,
+    }
+}
+
+fn native_mode(mode: Codec2Mode) -> Mode {
+    match mode {
+        Codec2Mode::Mode700C => Mode::Rate700C,
+        Codec2Mode::Mode1200 => Mode::Rate1200,
+        Codec2Mode::Mode1300 => Mode::Rate1300,
+        Codec2Mode::Mode1400 => Mode::Rate1400,
+        Codec2Mode::Mode1600 => Mode::Rate1600,
+        Codec2Mode::Mode2400 => Mode::Rate2400,
+        Codec2Mode::Mode3200 => Mode::Rate3200,
+    }
+}
+
+fn new_codec(mode: Mode) -> Box<Codec> {
+    let mut storage = Box::<Codec>::new_uninit();
+    Codec::initialise(&mut storage, mode);
+    // SAFETY: initialise completed in final storage above.
+    unsafe { storage.assume_init() }
+}
+
+/// Ratspeak fork: the Codec2 mode and speech per packet a Codec2 call sends in
+/// place of its profile's own (`TelephonyControl::SetCodec2Transmit`).
+///
+/// The packet keeps LXST's Codec2 framing: the mode header, then whole native
+/// frames. Receivers follow the header and decode every whole native frame, as
+/// Python `LinkSource` does; rsLXST before this decodes only 700C, 1600 and
+/// 3200, at any packet length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Codec2Transmit {
+    pub mode: Codec2Mode,
+    /// Speech per packet: a whole number of the mode's native frames (20 ms
+    /// for 2400 and 3200, 40 ms for the others), at most
+    /// [`Codec2Transmit::MAX_FRAME_MS`] and [`Codec2Transmit::MAX_PAYLOAD_BYTES`].
+    pub frame_ms: u16,
+}
+
+impl Codec2Transmit {
+    /// The most speech in one packet.
+    pub const MAX_FRAME_MS: u16 = 1_200;
+    /// The largest payload: with LXST's framing (a few bytes) it stays inside
+    /// the 431-byte MDU of a Link over Reticulum's 500-byte MTU.
+    pub const MAX_PAYLOAD_BYTES: usize = 400;
+
+    /// `None` unless the packet holds a whole number of native frames, one to
+    /// [`Self::MAX_FRAME_MS`], in at most [`Self::MAX_PAYLOAD_BYTES`].
+    pub fn new(mode: Codec2Mode, frame_ms: u16) -> Option<Self> {
+        let native_ms = native_mode(mode).samples() / 8;
+        let transmit = Self { mode, frame_ms };
+        (frame_ms > 0
+            && frame_ms <= Self::MAX_FRAME_MS
+            && usize::from(frame_ms).is_multiple_of(native_ms)
+            && transmit.payload_bytes() <= Self::MAX_PAYLOAD_BYTES)
+            .then_some(transmit)
+    }
+
+    /// PCM samples per packet, mono 8 kHz.
+    pub const fn sample_frames(self) -> usize {
+        self.frame_ms as usize * 8
+    }
+
+    /// Payload bytes including the mode header, excluding the outer codec byte.
+    pub fn payload_bytes(self) -> usize {
+        let mode = native_mode(self.mode);
+        1 + self.sample_frames() / mode.samples() * mode.bytes()
+    }
+}
+
+enum Codec2Framing {
+    Profile(Codec2PacketCodec<Native>),
+    Transmit {
+        codec: Box<Codec>,
+        transmit: Codec2Transmit,
+    },
+}
+
 pub(crate) struct Codec2Audio {
-    codec: Codec2PacketCodec<Native>,
+    framing: Codec2Framing,
     pcm: Vec<i16>,
 }
 impl Codec2Audio {
+    fn with_transmit(transmit: Codec2Transmit) -> Result<Self, Error> {
+        let transmit = Codec2Transmit::new(transmit.mode, transmit.frame_ms)
+            .ok_or_else(|| Error::Audio("invalid Codec2 transmit packet length".into()))?;
+        Ok(Self {
+            pcm: vec![0; transmit.sample_frames()],
+            framing: Codec2Framing::Transmit {
+                codec: new_codec(native_mode(transmit.mode)),
+                transmit,
+            },
+        })
+    }
+
     fn new(profile: Profile) -> Result<Self, Error> {
         let mode = match profile {
             Profile::BandwidthUltraLow => Mode::Rate700C,
@@ -40,15 +134,12 @@ impl Codec2Audio {
             Profile::BandwidthLow => Mode::Rate3200,
             _ => return Err(Error::Audio("unsupported native Codec2 profile".into())),
         };
-        let mut storage = Box::<Codec>::new_uninit();
-        Codec::initialise(&mut storage, mode);
-        // SAFETY: initialise completed in final storage above.
-        let backend = Native(unsafe { storage.assume_init() });
+        let backend = Native(new_codec(mode));
         let codec =
             Codec2PacketCodec::new(profile, backend).map_err(|e| Error::Audio(e.to_string()))?;
         Ok(Self {
             pcm: vec![0; codec.sample_frames()],
-            codec,
+            framing: Codec2Framing::Profile(codec),
         })
     }
     fn encode(&mut self, frame: &RawAudioFrame) -> Result<Frame, Error> {
@@ -65,25 +156,61 @@ impl Codec2Audio {
                 .round()
                 .clamp(-32768.0, 32767.0) as i16;
         }
-        let mut payload = vec![0; self.codec.payload_bytes()];
-        let result = self
-            .codec
-            .encode_into(&self.pcm, &mut payload)
-            .map_err(|e| Error::Audio(e.to_string()));
+        let result = match &mut self.framing {
+            Codec2Framing::Profile(codec) => {
+                let mut payload = vec![0; codec.payload_bytes()];
+                codec
+                    .encode_into(&self.pcm, &mut payload)
+                    .map(|_| payload)
+                    .map_err(|e| Error::Audio(e.to_string()))
+            }
+            Codec2Framing::Transmit { codec, transmit } => {
+                encode_transmit(codec, *transmit, &self.pcm)
+            }
+        };
         self.pcm.fill(0);
-        result?;
-        Ok(Frame::new(CodecKind::Codec2, payload))
+        Ok(Frame::new(CodecKind::Codec2, result?))
     }
+}
+
+fn encode_transmit(
+    codec: &mut Codec,
+    transmit: Codec2Transmit,
+    pcm: &[i16],
+) -> Result<Vec<u8>, Error> {
+    let mode = native_mode(transmit.mode);
+    let mut payload = Vec::with_capacity(transmit.payload_bytes());
+    payload.push(transmit.mode.header());
+    let mut native = [0u8; 8];
+    for chunk in pcm.chunks_exact(mode.samples()) {
+        let bytes = &mut native[..mode.bytes()];
+        codec
+            .encode(chunk, bytes)
+            .map_err(|_| Error::Audio("invalid native frame".into()))?;
+        payload.extend_from_slice(bytes);
+    }
+    Ok(payload)
 }
 pub(crate) enum AudioEncoder {
     Opus(Box<OpusEncoderState>),
     Codec2(Codec2Audio),
 }
 impl AudioEncoder {
+    #[cfg(test)]
     pub(crate) fn new(profile: Profile) -> Result<Self, Error> {
-        match profile.audio_codec() {
-            AudioCodec::Opus(_) => Ok(Self::Opus(Box::new(OpusEncoderState::new(profile)?))),
-            AudioCodec::Codec2(_) => Ok(Self::Codec2(Codec2Audio::new(profile)?)),
+        Self::with_codec2_transmit(profile, None)
+    }
+    /// A Codec2 profile sends `transmit` when given; Opus ignores it.
+    pub(crate) fn with_codec2_transmit(
+        profile: Profile,
+        transmit: Option<Codec2Transmit>,
+    ) -> Result<Self, Error> {
+        match (profile.audio_codec(), transmit) {
+            (AudioCodec::Opus(_), _) => Ok(Self::Opus(Box::new(OpusEncoderState::new(profile)?))),
+            (AudioCodec::Codec2(_), Some(transmit)) => {
+                Ok(Self::Codec2(Codec2Audio::with_transmit(transmit)?))
+            }
+            (AudioCodec::Codec2(_), None) => Ok(Self::Codec2(Codec2Audio::new(profile)?)),
         }
     }
     pub(crate) fn encode_frame(&mut self, frame: &RawAudioFrame) -> Result<Frame, Error> {
@@ -137,24 +264,11 @@ impl ReceiveDecoder {
             .ok_or_else(|| Error::Audio("empty Codec2 frame".into()))?;
         let wire_mode =
             Codec2Mode::from_header(header).map_err(|error| Error::Audio(error.to_string()))?;
-        let mode = match wire_mode {
-            Codec2Mode::Mode700C => Mode::Rate700C,
-            Codec2Mode::Mode1600 => Mode::Rate1600,
-            Codec2Mode::Mode3200 => Mode::Rate3200,
-            other => {
-                return Err(Error::Audio(format!(
-                    "unsupported native Codec2 mode {other:?}"
-                )));
-            }
-        };
+        let mode = native_mode(wire_mode);
         let index = match self.codec2.iter().position(|(m, _)| *m == wire_mode) {
             Some(index) => index,
             None => {
-                let mut storage = Box::<Codec>::new_uninit();
-                Codec::initialise(&mut storage, mode);
-                // SAFETY: initialise completed in final storage above.
-                self.codec2
-                    .push((wire_mode, unsafe { storage.assume_init() }));
+                self.codec2.push((wire_mode, new_codec(mode)));
                 self.codec2.len() - 1
             }
         };

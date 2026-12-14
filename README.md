@@ -166,7 +166,7 @@ python -m pip install numpy cryptography pyserial cffi "audioop-lts; python_vers
 
 | Crate | Purpose |
 | --- | --- |
-| `lxst-codec2` | Allocation-free native Codec2 700C/1600/3200 processing. |
+| `lxst-codec2` | Allocation-free native Codec2 700C/1200/1300/1400/1600/2400/3200 processing. |
 | `lxst-embedded` | Bounded `no_std` framing, session/PTT policy and Codec2 integration for Ratspeak's constrained devices. |
 | `lxst-core` | LXST constants, telephony profiles, signalling values, codec IDs, MessagePack packets, Raw audio frames, Opus encode/decode state, stream packetization, synthetic sources, and jitter buffers. This crate has no Reticulum runtime dependency. |
 | `lxst-rns` | The Reticulum link-packet boundary for no-receipt LXST signalling and media over active links. It packs outbound LXST packets and decodes inbound link plaintext into typed LXST packet/frame events. |

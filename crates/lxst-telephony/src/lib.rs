@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 use lxst_core::{
-    CallMode, CallRole, CodecKind, Frame, FrameStreamEvent, LxstPacket, OpusCodecError, Profile,
-    RawAudioFrame, RawBitDepth, Signal, SignallingStatus, TELEPHONY_DESTINATION_NAME,
+    AudioCodec, CallMode, CallRole, CodecKind, Frame, FrameStreamEvent, LxstPacket, OpusCodecError,
+    Profile, RawAudioFrame, RawBitDepth, Signal, SignallingStatus, TELEPHONY_DESTINATION_NAME,
     TelephonyAction, TelephonyCall,
 };
 use lxst_rns::{
@@ -40,6 +40,7 @@ use tokio::time::{Duration, Instant, timeout};
 mod capture_gate;
 mod media;
 pub use capture_gate::AudioTransmitGate;
+pub use media::Codec2Transmit;
 use media::{AudioEncoder, ReceiveDecoder};
 
 pub type LinkId = [u8; 16];
@@ -898,6 +899,15 @@ pub enum TelephonyControl {
     SwitchProfile {
         profile: Profile,
     },
+    /// Ratspeak fork: while the active profile is `profile` (a Codec2 one),
+    /// send `transmit`'s mode and packet length instead of the profile's own;
+    /// `None` sends the profile's own again. PCM frames given to the audio
+    /// stream must then hold `transmit.sample_frames()` samples. Takes effect
+    /// from the next frame and lasts until replaced, across calls.
+    SetCodec2Transmit {
+        profile: Profile,
+        transmit: Option<Codec2Transmit>,
+    },
     SwitchMode {
         mode: CallMode,
     },
@@ -1167,6 +1177,8 @@ struct TelephonyServiceTimeout {
 
 #[derive(Default)]
 struct TelephonyServiceMedia {
+    /// Ratspeak fork: `TelephonyControl::SetCodec2Transmit`.
+    codec2_transmit: Option<(Profile, Codec2Transmit)>,
     opus_encoder: Option<ActiveOpusEncoder>,
     opus_encoder_generation: u64,
     opus_decoder: Option<ActiveOpusDecoder>,
@@ -1178,6 +1190,7 @@ struct TelephonyServiceMedia {
 struct ActiveOpusEncoder {
     link_id: LinkId,
     profile: Profile,
+    codec2_transmit: Option<Codec2Transmit>,
     encoder: AudioEncoder,
 }
 
@@ -1280,17 +1293,23 @@ impl TelephonyServiceMedia {
         link_id: LinkId,
         profile: Profile,
     ) -> Result<&mut AudioEncoder, Error> {
-        let needs_new = self
-            .opus_encoder
-            .as_ref()
-            .is_none_or(|encoder| encoder.link_id != link_id || encoder.profile != profile);
+        let codec2_transmit = self
+            .codec2_transmit
+            .filter(|(for_profile, _)| *for_profile == profile)
+            .map(|(_, transmit)| transmit);
+        let needs_new = self.opus_encoder.as_ref().is_none_or(|encoder| {
+            encoder.link_id != link_id
+                || encoder.profile != profile
+                || encoder.codec2_transmit != codec2_transmit
+        });
 
         if needs_new {
             self.opus_encoder_generation += 1;
             self.opus_encoder = Some(ActiveOpusEncoder {
                 link_id,
                 profile,
-                encoder: AudioEncoder::new(profile)?,
+                codec2_transmit,
+                encoder: AudioEncoder::with_codec2_transmit(profile, codec2_transmit)?,
             });
         }
 
@@ -1723,6 +1742,20 @@ impl TelephonyService {
                 let commands = self.core.switch_active_profile(profile);
                 self.control_commands(commands).await
             }
+            TelephonyControl::SetCodec2Transmit { profile, transmit } => match transmit {
+                Some(transmit)
+                    if !matches!(profile.audio_codec(), AudioCodec::Codec2(_))
+                        || Codec2Transmit::new(transmit.mode, transmit.frame_ms).is_none() =>
+                {
+                    Err(Error::Audio(format!(
+                        "Codec2 transmit {transmit:?} does not fit profile {profile:?}"
+                    )))
+                }
+                _ => {
+                    self.media.codec2_transmit = transmit.map(|transmit| (profile, transmit));
+                    Ok(())
+                }
+            },
             TelephonyControl::SwitchMode { mode } => {
                 let commands = self.core.switch_active_mode(mode);
                 self.control_commands(commands).await

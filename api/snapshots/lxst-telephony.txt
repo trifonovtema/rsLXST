@@ -128,6 +128,9 @@ pub lxst_telephony::TelephonyControl::SendRawFrames
 pub lxst_telephony::TelephonyControl::SendRawFrames::bit_depth: lxst_core::wire::RawBitDepth
 pub lxst_telephony::TelephonyControl::SendRawFrames::frames: alloc::vec::Vec<lxst_core::raw::RawAudioFrame>
 pub lxst_telephony::TelephonyControl::SetAccessPolicy(lxst_telephony::CallerAccessPolicy)
+pub lxst_telephony::TelephonyControl::SetCodec2Transmit
+pub lxst_telephony::TelephonyControl::SetCodec2Transmit::profile: lxst_core::profile::Profile
+pub lxst_telephony::TelephonyControl::SetCodec2Transmit::transmit: core::option::Option<lxst_telephony::Codec2Transmit>
 pub lxst_telephony::TelephonyControl::SetExternalBusy(bool)
 pub lxst_telephony::TelephonyControl::Shutdown
 pub lxst_telephony::TelephonyControl::SquelchTransmit(bool)
@@ -269,6 +272,15 @@ impl lxst_telephony::CallerAccessPolicy
 pub fn lxst_telephony::CallerAccessPolicy::is_allowed(&self, &lxst_telephony::IdentityHash) -> bool
 impl core::default::Default for lxst_telephony::CallerAccessPolicy
 pub fn lxst_telephony::CallerAccessPolicy::default() -> Self
+pub struct lxst_telephony::Codec2Transmit
+pub lxst_telephony::Codec2Transmit::frame_ms: u16
+pub lxst_telephony::Codec2Transmit::mode: lxst_core::wire::Codec2Mode
+impl lxst_telephony::Codec2Transmit
+pub const lxst_telephony::Codec2Transmit::MAX_FRAME_MS: u16
+pub const lxst_telephony::Codec2Transmit::MAX_PAYLOAD_BYTES: usize
+pub fn lxst_telephony::Codec2Transmit::new(lxst_core::wire::Codec2Mode, u16) -> core::option::Option<Self>
+pub fn lxst_telephony::Codec2Transmit::payload_bytes(self) -> usize
+pub const fn lxst_telephony::Codec2Transmit::sample_frames(self) -> usize
 pub struct lxst_telephony::OutgoingLinkRequest
 impl core::fmt::Debug for lxst_telephony::OutgoingLinkRequest
 pub fn lxst_telephony::OutgoingLinkRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result

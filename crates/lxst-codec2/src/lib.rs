@@ -30,19 +30,42 @@ pub enum Mode {
     Rate1600,
     Rate3200,
     Rate700C,
+    /// 48 bits per 40 ms: vector-quantised LSPs.
+    Rate1200,
+    /// 52 bits (seven bytes) per 40 ms.
+    Rate1300,
+    /// 56 bits (seven bytes) per 40 ms.
+    Rate1400,
+    /// 48 bits per 20 ms.
+    Rate2400,
 }
 
 impl Mode {
+    /// Every mode, lowest bit rate first.
+    pub const ALL: [Self; 7] = [
+        Self::Rate700C,
+        Self::Rate1200,
+        Self::Rate1300,
+        Self::Rate1400,
+        Self::Rate1600,
+        Self::Rate2400,
+        Self::Rate3200,
+    ];
+
     pub const fn samples(self) -> usize {
         match self {
-            Self::Rate1600 | Self::Rate700C => 320,
-            Self::Rate3200 => 160,
+            Self::Rate1600 | Self::Rate700C | Self::Rate1200 | Self::Rate1300 | Self::Rate1400 => {
+                320
+            }
+            Self::Rate3200 | Self::Rate2400 => 160,
         }
     }
 
     pub const fn bytes(self) -> usize {
         match self {
             Self::Rate700C => 4,
+            Self::Rate1200 | Self::Rate2400 => 6,
+            Self::Rate1300 | Self::Rate1400 => 7,
             Self::Rate1600 | Self::Rate3200 => 8,
         }
     }
@@ -85,6 +108,10 @@ impl Codec {
             Mode::Rate1600 => native::Codec2Mode::MODE_1600,
             Mode::Rate3200 => native::Codec2Mode::MODE_3200,
             Mode::Rate700C => native::Codec2Mode::MODE_700C,
+            Mode::Rate1200 => native::Codec2Mode::MODE_1200,
+            Mode::Rate1300 => native::Codec2Mode::MODE_1300,
+            Mode::Rate1400 => native::Codec2Mode::MODE_1400,
+            Mode::Rate2400 => native::Codec2Mode::MODE_2400,
         });
     }
 
@@ -100,6 +127,10 @@ impl Codec {
             native::Codec2Mode::MODE_1600 => Mode::Rate1600,
             native::Codec2Mode::MODE_3200 => Mode::Rate3200,
             native::Codec2Mode::MODE_700C => Mode::Rate700C,
+            native::Codec2Mode::MODE_1200 => Mode::Rate1200,
+            native::Codec2Mode::MODE_1300 => Mode::Rate1300,
+            native::Codec2Mode::MODE_1400 => Mode::Rate1400,
+            native::Codec2Mode::MODE_2400 => Mode::Rate2400,
         }
     }
 

@@ -35,6 +35,10 @@ impl Codec2Backend for &mut lxst_codec2::Codec {
             lxst_codec2::Mode::Rate1600 => Codec2Mode::Mode1600,
             lxst_codec2::Mode::Rate3200 => Codec2Mode::Mode3200,
             lxst_codec2::Mode::Rate700C => Codec2Mode::Mode700C,
+            lxst_codec2::Mode::Rate1200 => Codec2Mode::Mode1200,
+            lxst_codec2::Mode::Rate1300 => Codec2Mode::Mode1300,
+            lxst_codec2::Mode::Rate1400 => Codec2Mode::Mode1400,
+            lxst_codec2::Mode::Rate2400 => Codec2Mode::Mode2400,
         }
     }
     fn encode_native(&mut self, pcm: &[i16], encoded: &mut [u8]) -> Result<(), Self::Error> {

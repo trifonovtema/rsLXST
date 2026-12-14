@@ -3,10 +3,15 @@ pub enum lxst_codec2::Error
 pub lxst_codec2::Error::EncodedLength
 pub lxst_codec2::Error::PcmLength
 pub enum lxst_codec2::Mode
+pub lxst_codec2::Mode::Rate1200
+pub lxst_codec2::Mode::Rate1300
+pub lxst_codec2::Mode::Rate1400
 pub lxst_codec2::Mode::Rate1600
+pub lxst_codec2::Mode::Rate2400
 pub lxst_codec2::Mode::Rate3200
 pub lxst_codec2::Mode::Rate700C
 impl lxst_codec2::Mode
+pub const lxst_codec2::Mode::ALL: [Self; 7]
 pub const fn lxst_codec2::Mode::bytes(self) -> usize
 pub const fn lxst_codec2::Mode::samples(self) -> usize
 pub struct lxst_codec2::Codec

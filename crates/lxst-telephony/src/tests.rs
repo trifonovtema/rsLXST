@@ -4672,11 +4672,198 @@ fn native_codec2_rejects_bad_shapes_and_mode_without_poisoning_valid_media() {
             .unwrap();
         let mut decoder = media::ReceiveDecoder::new(profile);
         let mode = packet.payload[0];
-        packet.payload[0] ^= 1;
+        // 0x00-0x06 are all Codec2 modes now (Ratspeak fork); 0x07 is none.
+        packet.payload[0] = 0x07;
         assert!(decoder.decode_frame(&packet).is_err());
         packet.payload[0] = mode;
         assert!(decoder.decode_frame(&packet).is_ok());
     }
+}
+
+fn synthetic_8k_frame(sample_frames: usize) -> RawAudioFrame {
+    SyntheticSource::new(
+        1,
+        8_000,
+        sample_frames,
+        SyntheticSourceKind::Sine {
+            frequency_hz: 440.0,
+            amplitude: 0.25,
+        },
+    )
+    .unwrap()
+    .next_raw_frame()
+    .unwrap()
+}
+
+// Ratspeak fork: Codec2 1200, 1300, 1400 and 2400, and longer packets.
+#[test]
+fn every_codec2_mode_round_trips_through_its_mode_header() {
+    use lxst_core::Codec2Mode::*;
+    for (mode, header, native_ms, native_bytes) in [
+        (Mode700C, 0x00, 40, 4),
+        (Mode1200, 0x01, 40, 6),
+        (Mode1300, 0x02, 40, 7),
+        (Mode1400, 0x03, 40, 7),
+        (Mode1600, 0x04, 40, 8),
+        (Mode2400, 0x05, 20, 6),
+        (Mode3200, 0x06, 20, 8),
+    ] {
+        for frame_ms in [400u16, 800] {
+            let transmit = Codec2Transmit::new(mode, frame_ms).unwrap();
+            let natives = usize::from(frame_ms) / native_ms;
+            assert_eq!(transmit.payload_bytes(), 1 + natives * native_bytes);
+            let mut encoder = media::AudioEncoder::with_codec2_transmit(
+                Profile::BandwidthUltraLow,
+                Some(transmit),
+            )
+            .unwrap();
+            // The receiver follows the header whatever its own profile is.
+            let mut decoder = media::ReceiveDecoder::new(Profile::BandwidthUltraLow);
+            let mut energy = 0.0;
+            for _ in 0..3 {
+                let frame = encoder
+                    .encode_frame(&synthetic_8k_frame(transmit.sample_frames()))
+                    .unwrap();
+                assert_eq!(frame.codec, CodecKind::Codec2);
+                assert_eq!(frame.payload[0], header, "{mode:?}");
+                assert_eq!(frame.payload.len(), transmit.payload_bytes());
+                let decoded = decoder.decode_frame(&frame).unwrap();
+                assert_eq!(
+                    decoded.sample_frames(),
+                    transmit.sample_frames(),
+                    "{mode:?}"
+                );
+                assert!(decoded.samples.iter().all(|v| v.is_finite()), "{mode:?}");
+                energy = decoded.samples.iter().map(|v| v * v).sum::<f32>()
+                    / decoded.samples.len() as f32;
+            }
+            // The tone comes back quieter, but never as silence.
+            assert!(
+                energy > 0.000_05,
+                "{mode:?} {frame_ms} ms decoded to silence: {energy}"
+            );
+            assert!(
+                encoder
+                    .encode_frame(&synthetic_8k_frame(transmit.sample_frames() - 320))
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn codec2_transmit_of_700c_at_400_ms_is_the_profile_s_own_packet() {
+    let profile = Profile::BandwidthUltraLow;
+    let pcm = synthetic_frame_for_profile(profile);
+    let mut standard = media::AudioEncoder::new(profile).unwrap();
+    let transmit = Codec2Transmit::new(lxst_core::Codec2Mode::Mode700C, 400).unwrap();
+    let mut chosen = media::AudioEncoder::with_codec2_transmit(profile, Some(transmit)).unwrap();
+    for _ in 0..5 {
+        let a = standard.encode_frame(&pcm).unwrap();
+        let b = chosen.encode_frame(&pcm).unwrap();
+        assert_eq!(a.payload, b.payload);
+        assert_eq!(a.payload.len(), 41);
+    }
+    // Longer 700C packets keep the header and the four-byte native frames,
+    // which every rsLXST and Python receiver decodes whole.
+    let long = Codec2Transmit::new(lxst_core::Codec2Mode::Mode700C, 1_200).unwrap();
+    assert_eq!(long.payload_bytes(), 121);
+}
+
+#[test]
+fn codec2_transmit_rejects_packets_that_are_not_whole_native_frames() {
+    use lxst_core::Codec2Mode::*;
+    assert!(Codec2Transmit::new(Mode700C, 0).is_none());
+    assert!(Codec2Transmit::new(Mode700C, 420).is_none());
+    assert!(Codec2Transmit::new(Mode700C, 1_240).is_none());
+    assert!(Codec2Transmit::new(Mode3200, 20).is_some());
+    assert!(Codec2Transmit::new(Mode1300, 1_200).is_some());
+    // 60 native 3200 frames would not fit one Link packet.
+    assert!(Codec2Transmit::new(Mode3200, 1_200).is_none());
+    assert!(
+        media::AudioEncoder::with_codec2_transmit(
+            Profile::BandwidthUltraLow,
+            Some(Codec2Transmit {
+                mode: Mode700C,
+                frame_ms: 420
+            })
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_codec2_call_sends_the_transmit_it_was_given_and_its_own_again_after() {
+    use std::sync::Arc;
+    let profile = Profile::BandwidthUltraLow;
+    let (mut service, remote, link_id, _incoming, mut events, mut transport) =
+        established_outgoing_service_with_transport(profile, 0x96, 32);
+    let transmit = Codec2Transmit::new(lxst_core::Codec2Mode::Mode1300, 800).unwrap();
+    // Not for an Opus profile.
+    assert!(
+        service
+            .handle_control(TelephonyControl::SetCodec2Transmit {
+                profile: Profile::QualityHigh,
+                transmit: Some(transmit),
+            })
+            .await
+    );
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        TelephonyServiceEvent::Error { .. }
+    ));
+    assert!(
+        service
+            .handle_control(TelephonyControl::SetCodec2Transmit {
+                profile,
+                transmit: Some(transmit),
+            })
+            .await
+    );
+    let gate = Arc::new(AudioTransmitGate::new());
+    let (source, frames) = mpsc::channel(3);
+    assert!(
+        service
+            .handle_control(TelephonyControl::StartAudioStream {
+                link_id,
+                profile,
+                frames,
+                gate: Some(gate.clone())
+            })
+            .await
+    );
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        TelephonyServiceEvent::AudioTransmitStreamStarted { .. }
+    ));
+    assert!(gate.update(1, true));
+    // As above: the new lease drops what the stream held before its edge.
+    source.try_send(synthetic_8k_frame(6_400)).unwrap();
+    assert!(service.pump_opus_stream().await);
+    assert!(transport.try_recv().is_err());
+    let mut sent = Vec::new();
+    for (transmit, sample_frames) in [
+        (Some(transmit), 6_400),
+        (None, profile.sample_frames_per_packet()),
+    ] {
+        assert!(
+            service
+                .handle_control(TelephonyControl::SetCodec2Transmit { profile, transmit })
+                .await
+        );
+        source.try_send(synthetic_8k_frame(sample_frames)).unwrap();
+        assert!(service.pump_opus_stream().await);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            TelephonyServiceEvent::MediaSent { .. }
+        ));
+        let (_, encrypted) = take_outbound(&mut transport);
+        let packet = LxstPacket::decode(&remote.decrypt(&encrypted).unwrap()).unwrap();
+        sent.push(packet.frames[0].payload.clone());
+    }
+    assert_eq!((sent[0][0], sent[0].len()), (0x02, 1 + 20 * 7));
+    assert_eq!((sent[1][0], sent[1].len()), (0x00, 41));
+    gate.close();
 }
 
 fn upstream_media_vectors() -> serde_json::Value {

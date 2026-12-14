@@ -68,6 +68,9 @@ checks retain the historical baseline.
 accept negotiated Opus and native Codec2 700C/1600/3200 profiles. Original Opus
 controls remain available. Codec2 media emits `Audio*` service events; the
 existing Opus event stream is unchanged. Standard ULBW uses ten four-byte 700C frames per 400 ms packet.
+`SetCodec2Transmit` (Ratspeak fork) sends another Codec2 mode or packet length
+under the negotiated Codec2 profile; the receiver follows each frame's mode
+header and decodes every whole native frame.
 
 `StartAudioStream` binds the exact active Link and optionally shares an
 `AudioTransmitGate` with the local input owner. Renew one press serial while

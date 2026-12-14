@@ -1,6 +1,7 @@
 # Bounded Rust Codec2
 
-Allocation-free `no_std` native 700C/1600/3200 speech at mono 8 kHz PCM16.
+Allocation-free `no_std` native 700C/1200/1300/1400/1600/2400/3200 speech at
+mono 8 kHz PCM16.
 This is the pinned Rust Codec2 port with fixed storage, per-instance synthesis
 randomness and pure-Rust `libm` math. It has no allocator dependency.
 
@@ -16,15 +17,22 @@ four zero padding bits). Its default spectral postfilter is enabled and front
 EQ is disabled, matching the pinned C reference. Mode identity is explicit;
 700C and 1600 have equal sample counts but different bitstreams.
 
+1200, 1300, 1400 and 2400 (Ratspeak fork) are the pinned port's own modes,
+which earlier releases left out: 320 samples in six, seven and seven bytes, and
+160 samples in six bytes. Their bitstreams were checked against the C codec2
+1.2 `c2enc`/`c2dec` on speech: either decoder plays either encoder's bits
+alike, and 93-99% of the encoded bytes are equal (the rest differ by floating
+point). 450 and 450PWB are not ported.
+
 LXST framing and negotiation belong to `lxst-core`, not this backend.
 Opus, memo containers, audio drivers and real-time target qualification are not
 provided here. Codec state plus worst-case nested DSP stack and I/O buffers must
 fit the selected device budget. A target build is not a timing/stack measurement.
 
-`cargo test -p lxst-codec2 --release` checks allocation-free initialization,
-reset and streaming; rejected inputs; independent duplex histories; hostile
-correctly-sized decoder frames; padding; and FFT, pitch-search and background
-estimator regressions. 700C codebooks can be reproduced from the pinned C source
+`cargo test -p lxst-codec2 --release` checks, for every mode, allocation-free
+initialization, reset and streaming; rejected inputs; independent duplex
+histories; hostile correctly-sized decoder frames; padding; a round trip of a
+speech-like signal; and FFT, pitch-search and background estimator regressions. 700C codebooks can be reproduced from the pinned C source
 using `tools/generate-codec2-700c-codebooks.py SOURCE --check`. Numerical
 comparison uses the pinned C reference with compiler FMA contraction disabled
 to match Rust scalar operations; default compiler contraction may accumulate

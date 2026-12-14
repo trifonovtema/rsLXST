@@ -19,7 +19,7 @@ static ALLOCATOR: Meter = Meter;
 // One process/thread: unrelated parallel test allocations cannot contaminate
 // the count. Large states are allocated before measurement and initialised in place.
 fn main() {
-    for mode in [Mode::Rate1600, Mode::Rate3200, Mode::Rate700C] {
+    for mode in Mode::ALL {
         let mut duplex_storage = Box::<Codec>::new_uninit();
         let mut encoder_storage = Box::<Codec>::new_uninit();
         let mut decoder_storage = Box::<Codec>::new_uninit();
@@ -124,11 +124,8 @@ fn main() {
             before,
             "initialisation/reset/stream allocated"
         );
-        let other = match mode {
-            Mode::Rate1600 => Mode::Rate3200,
-            Mode::Rate3200 => Mode::Rate700C,
-            Mode::Rate700C => Mode::Rate1600,
-        };
+        let index = Mode::ALL.iter().position(|m| *m == mode).unwrap();
+        let other = Mode::ALL[(index + 1) % Mode::ALL.len()];
         duplex.reset(other);
         assert_eq!(duplex.mode(), other);
         assert_eq!(ALLOCATIONS.load(Relaxed), before);

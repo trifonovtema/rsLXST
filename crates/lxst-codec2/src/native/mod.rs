@@ -598,6 +598,10 @@ pub enum Codec2Mode {
 
     MODE_1600,
     MODE_700C,
+    MODE_2400,
+    MODE_1400,
+    MODE_1300,
+    MODE_1200,
     //MODE_450,
     //MODE_450PWB,
 }
@@ -665,6 +669,10 @@ impl Codec2 {
 
             MODE_1600 => 64,
             MODE_700C => 28,
+            MODE_2400 => 48,
+            MODE_1400 => 56,
+            MODE_1300 => 52,
+            MODE_1200 => 48,
             // MODE_450 => 18,
             // MODE_450PWB => 18,
         }
@@ -676,6 +684,8 @@ impl Codec2 {
             MODE_3200 => 160,
             MODE_1600 => 320,
             MODE_700C => 320,
+            MODE_2400 => 160,
+            MODE_1400 | MODE_1300 | MODE_1200 => 320,
             //MODE_450PWB => 640,
         }
     }
@@ -688,6 +698,10 @@ impl Codec2 {
 
             MODE_1600 => self.codec2_encode_1600(bits, speech),
             MODE_700C => self.codec2_encode_700c(bits, speech),
+            MODE_2400 => self.codec2_encode_2400(bits, speech),
+            MODE_1400 => self.codec2_encode_1400(bits, speech),
+            MODE_1300 => self.codec2_encode_1300(bits, speech),
+            MODE_1200 => self.codec2_encode_1200(bits, speech),
         }
     }
 
@@ -699,6 +713,11 @@ impl Codec2 {
 
             MODE_1600 => self.codec2_decode_1600(speech, bits),
             MODE_700C => self.codec2_decode_700c(speech, bits),
+            MODE_2400 => self.codec2_decode_2400(speech, bits),
+            MODE_1400 => self.codec2_decode_1400(speech, bits),
+            // C codec2_decode passes no bit-error estimate: 0.
+            MODE_1300 => self.codec2_decode_1300(speech, bits, 0.0),
+            MODE_1200 => self.codec2_decode_1200(speech, bits),
         }
     }
 
