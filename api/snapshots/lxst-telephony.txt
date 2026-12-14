@@ -260,6 +260,7 @@ impl lxst_telephony::AudioTransmitGate
 pub fn lxst_telephony::AudioTransmitGate::allows(&self) -> bool
 pub fn lxst_telephony::AudioTransmitGate::close(&self)
 pub fn lxst_telephony::AudioTransmitGate::new() -> Self
+pub fn lxst_telephony::AudioTransmitGate::released(&self) -> bool
 pub fn lxst_telephony::AudioTransmitGate::serial(&self) -> u64
 pub fn lxst_telephony::AudioTransmitGate::update(&self, u64, bool) -> bool
 pub struct lxst_telephony::CallLinkCloses(_)
@@ -278,6 +279,8 @@ pub lxst_telephony::Codec2Transmit::mode: lxst_core::wire::Codec2Mode
 impl lxst_telephony::Codec2Transmit
 pub const lxst_telephony::Codec2Transmit::MAX_FRAME_MS: u16
 pub const lxst_telephony::Codec2Transmit::MAX_PAYLOAD_BYTES: usize
+pub fn lxst_telephony::Codec2Transmit::for_profile(lxst_core::profile::Profile) -> core::option::Option<Self>
+pub fn lxst_telephony::Codec2Transmit::native_sample_frames(self) -> usize
 pub fn lxst_telephony::Codec2Transmit::new(lxst_core::wire::Codec2Mode, u16) -> core::option::Option<Self>
 pub fn lxst_telephony::Codec2Transmit::payload_bytes(self) -> usize
 pub const fn lxst_telephony::Codec2Transmit::sample_frames(self) -> usize

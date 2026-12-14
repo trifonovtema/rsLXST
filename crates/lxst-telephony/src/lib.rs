@@ -1206,6 +1206,9 @@ struct ActiveOpusTransmitStream {
     frames_rx: mpsc::Receiver<RawAudioFrame>,
     gate: Option<std::sync::Arc<AudioTransmitGate>>,
     gate_serial: u64,
+    /// Ratspeak fork: the release whose queued frames were already taken
+    /// as the end of its speech (`AudioTransmitGate::released`).
+    tail_serial: Option<u64>,
 }
 
 struct ActiveOpusReceiveStream {
@@ -1708,6 +1711,12 @@ impl TelephonyService {
                 return match self.start_opus_stream(profile, frames).await {
                     Ok(()) => {
                         if let Some(stream) = self.media.opus_transmit_stream.as_mut() {
+                            // Ratspeak fork: a release before this stream has
+                            // no speech of its own in it.
+                            stream.tail_serial = gate
+                                .as_ref()
+                                .filter(|gate| gate.released())
+                                .map(|gate| gate.serial());
                             stream.gate = gate;
                         }
                         true
@@ -2003,6 +2012,7 @@ impl TelephonyService {
             frames_rx,
             gate: None,
             gate_serial: 0,
+            tail_serial: None,
         });
 
         if emit_service_event(
@@ -2054,15 +2064,39 @@ impl TelephonyService {
 
     fn drain_opus_stream_frames(&mut self) -> Option<(Profile, Vec<RawAudioFrame>, bool)> {
         let stream = self.media.opus_transmit_stream.as_mut()?;
-        if let Some(gate) = &stream.gate {
-            let serial = gate.serial();
-            if serial != stream.gate_serial {
-                while stream.frames_rx.try_recv().is_ok() {}
-                stream.gate_serial = serial;
-            }
-        }
         let mut frames = Vec::new();
         let mut source_closed = false;
+        if let Some(gate) = &stream.gate {
+            let serial = gate.serial();
+            // Ratspeak fork: a release keeps the frames queued before it,
+            // the end of the speech (a host's last frame may be shorter);
+            // a press still drops stale ones.
+            let released = gate.released();
+            if serial != stream.gate_serial {
+                if !released {
+                    while stream.frames_rx.try_recv().is_ok() {}
+                }
+                stream.gate_serial = serial;
+            }
+            if released && stream.tail_serial != Some(serial) {
+                stream.tail_serial = Some(serial);
+                loop {
+                    match stream.frames_rx.try_recv() {
+                        Ok(frame) => frames.push(frame),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            source_closed = true;
+                            break;
+                        }
+                    }
+                }
+                return (!frames.is_empty() || source_closed).then_some((
+                    stream.profile,
+                    frames,
+                    source_closed,
+                ));
+            }
+        }
         let max_frames = self.config.media_frames_per_tick.max(1);
 
         for _ in 0..max_frames {
@@ -2229,18 +2263,22 @@ impl TelephonyService {
                 .map(|frame| encoder.encode_frame(frame))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        if self
-            .media
-            .opus_transmit_stream
-            .as_ref()
-            .and_then(|stream| stream.gate.as_ref())
-            .is_some_and(|gate| !gate.allows())
+        // Ratspeak fork: frames captured before a release still go.
+        let released = gate.as_ref().is_some_and(|gate| gate.released());
+        if !released
+            && self
+                .media
+                .opus_transmit_stream
+                .as_ref()
+                .and_then(|stream| stream.gate.as_ref())
+                .is_some_and(|gate| !gate.allows())
         {
             return Ok(());
         }
-        if gate
-            .as_ref()
-            .is_some_and(|gate| Some(gate.serial()) != serial)
+        if !released
+            && gate
+                .as_ref()
+                .is_some_and(|gate| Some(gate.serial()) != serial)
         {
             return Ok(());
         }

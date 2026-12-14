@@ -4610,11 +4610,22 @@ async fn native_codec2_duplex_and_input_lease_use_the_real_link() {
                 .sample_frames(),
             profile.sample_frames_per_packet()
         );
+        // Ratspeak fork: what was captured before the release still goes;
+        // nothing after it does.
         source
             .try_send(synthetic_frame_for_profile(profile))
             .unwrap();
         assert!(gate.update(2, false));
         assert!(!gate.update(1, true));
+        assert!(service.pump_opus_stream().await);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            TelephonyServiceEvent::MediaSent { .. }
+        ));
+        let _ = take_outbound(&mut transport);
+        source
+            .try_send(synthetic_frame_for_profile(profile))
+            .unwrap();
         assert!(service.pump_opus_stream().await);
         assert!(transport.try_recv().is_err());
         let (sink, mut output) = mpsc::channel(3);
@@ -4744,8 +4755,103 @@ fn every_codec2_mode_round_trips_through_its_mode_header() {
             );
             assert!(
                 encoder
-                    .encode_frame(&synthetic_8k_frame(transmit.sample_frames() - 320))
-                    .is_err()
+                    .encode_frame(&synthetic_8k_frame(transmit.sample_frames() - 80))
+                    .is_err(),
+                "not whole native frames"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_codec2_profile_still_sends_the_reference_packet() {
+    // tema.3, upstream rsLXST and handheld firmware frame a profile's packet
+    // with Codec2PacketCodec; a full packet stays byte for byte the same.
+    for profile in [
+        Profile::BandwidthUltraLow,
+        Profile::BandwidthVeryLow,
+        Profile::BandwidthLow,
+    ] {
+        let pcm = synthetic_frame_for_profile(profile);
+        let pcm_i16: Vec<i16> = pcm
+            .samples
+            .iter()
+            .map(|v| {
+                (v.clamp(-1.0, 1.0) * 32768.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16
+            })
+            .collect();
+        let mut reference = media::Native::packet_codec(profile);
+        let mut encoder = media::AudioEncoder::new(profile).unwrap();
+        for _ in 0..5 {
+            let mut expected = vec![0; reference.payload_bytes()];
+            reference.encode_into(&pcm_i16, &mut expected).unwrap();
+            assert_eq!(
+                encoder.encode_frame(&pcm).unwrap().payload,
+                expected,
+                "{profile:?}"
+            );
+        }
+    }
+}
+
+/// The end of a push-to-talk press: fewer whole native frames than a full
+/// packet, down to one, framed as any packet, which every receiver decodes
+/// frame by frame (rsLXST `ReceiveDecoder` since before tema.3, Python
+/// `Codec2.decode`).
+#[test]
+fn a_short_last_packet_carries_whole_native_frames_and_plays() {
+    use lxst_core::Codec2Mode::*;
+    for (profile, transmit, native_samples, native_bytes, header) in [
+        (Profile::BandwidthUltraLow, None, 320, 4, 0x00),
+        (Profile::BandwidthVeryLow, None, 320, 8, 0x04),
+        (Profile::BandwidthLow, None, 160, 8, 0x06),
+        (
+            Profile::BandwidthUltraLow,
+            Codec2Transmit::new(Mode1300, 1_200),
+            320,
+            7,
+            0x02,
+        ),
+        (
+            Profile::BandwidthUltraLow,
+            Codec2Transmit::new(Mode700C, 800),
+            320,
+            4,
+            0x00,
+        ),
+    ] {
+        let mut encoder = media::AudioEncoder::with_codec2_transmit(profile, transmit).unwrap();
+        let mut decoder = media::ReceiveDecoder::new(profile);
+        let full = transmit.map_or(profile.sample_frames_per_packet(), |t| t.sample_frames());
+        assert_eq!(
+            transmit
+                .unwrap_or(Codec2Transmit::for_profile(profile).unwrap())
+                .native_sample_frames(),
+            native_samples
+        );
+        for natives in [1, 3, full / native_samples - 1] {
+            let frame = synthetic_8k_frame(natives * native_samples);
+            let packet = encoder.encode_frame(&frame).unwrap();
+            assert_eq!(packet.payload[0], header, "{profile:?} {transmit:?}");
+            assert_eq!(packet.payload.len(), 1 + natives * native_bytes);
+            let played = decoder.decode_frame(&packet).unwrap();
+            assert_eq!(
+                played.sample_frames() as u32 * 8_000 / profile.sample_rate_hz(),
+                (natives * native_samples) as u32,
+                "plays all of it"
+            );
+        }
+        // Not a whole native frame, nothing, or more than a packet.
+        for bad in [
+            native_samples / 2,
+            native_samples + 1,
+            full + native_samples,
+        ] {
+            assert!(
+                encoder.encode_frame(&synthetic_8k_frame(bad)).is_err(),
+                "{bad}"
             );
         }
     }
@@ -4863,6 +4969,81 @@ async fn a_codec2_call_sends_the_transmit_it_was_given_and_its_own_again_after()
     }
     assert_eq!((sent[0][0], sent[0].len()), (0x02, 1 + 20 * 7));
     assert_eq!((sent[1][0], sent[1].len()), (0x00, 41));
+    gate.close();
+}
+
+/// Ratspeak fork: a release mid-packet sends what was captured before it,
+/// as a shorter last packet, and nothing captured after it.
+#[tokio::test]
+async fn a_release_mid_packet_sends_the_end_of_the_speech() {
+    use std::sync::Arc;
+    let profile = Profile::BandwidthUltraLow;
+    let (mut service, remote, link_id, _incoming, mut events, mut transport) =
+        established_outgoing_service_with_transport(profile, 0x97, 32);
+    let gate = Arc::new(AudioTransmitGate::new());
+    let (source, frames) = mpsc::channel(4);
+    assert!(
+        service
+            .handle_control(TelephonyControl::StartAudioStream {
+                link_id,
+                profile,
+                frames,
+                gate: Some(gate.clone())
+            })
+            .await
+    );
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        TelephonyServiceEvent::AudioTransmitStreamStarted { .. }
+    ));
+    assert!(gate.update(1, true));
+    // The press drops what the stream held before it.
+    source.try_send(synthetic_8k_frame(3_200)).unwrap();
+    assert!(service.pump_opus_stream().await);
+    assert!(transport.try_recv().is_err());
+    let mut sent = Vec::new();
+    let mut send = async |samples: usize, release: Option<u64>| {
+        source.try_send(synthetic_8k_frame(samples)).unwrap();
+        if let Some(serial) = release {
+            assert!(gate.update(serial, false));
+        }
+        assert!(service.pump_opus_stream().await);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            TelephonyServiceEvent::MediaSent { frames: 1, .. }
+        ));
+        let (_, encrypted) = take_outbound(&mut transport);
+        LxstPacket::decode(&remote.decrypt(&encrypted).unwrap())
+            .unwrap()
+            .frames[0]
+            .payload
+            .clone()
+    };
+    sent.push(send(3_200, None).await);
+    // 120 ms left when the button comes up: three native frames.
+    sent.push(send(960, Some(2)).await);
+    assert_eq!((sent[0][0], sent[0].len()), (0x00, 41));
+    assert_eq!((sent[1][0], sent[1].len()), (0x00, 1 + 3 * 4));
+    let mut decoder = media::ReceiveDecoder::new(profile);
+    assert_eq!(
+        decoder
+            .decode_frame(&Frame::new(CodecKind::Codec2, sent[1].clone()))
+            .unwrap()
+            .sample_frames(),
+        960
+    );
+    // Nothing captured after the release goes.
+    source.try_send(synthetic_8k_frame(3_200)).unwrap();
+    assert!(service.pump_opus_stream().await);
+    assert!(transport.try_recv().is_err());
+    // The next press starts clean.
+    assert!(gate.update(3, true));
+    source.try_send(synthetic_8k_frame(3_200)).unwrap();
+    assert!(service.pump_opus_stream().await);
+    assert!(
+        transport.try_recv().is_err(),
+        "stale frame dropped at the press"
+    );
     gate.close();
 }
 

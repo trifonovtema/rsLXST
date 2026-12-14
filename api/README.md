@@ -75,8 +75,11 @@ header and decodes every whole native frame.
 `StartAudioStream` binds the exact active Link and optionally shares an
 `AudioTransmitGate` with the local input owner. Renew one press serial while
 held, use a newer serial on release, and close the gate when its owner retires.
-Expired, cancelled or superseded input cannot admit queued PCM; new edges clear
-pending PCM. The gate times out after 750 ms without renewal and after a ten
+Expired, cancelled or superseded input cannot admit queued PCM; a new press
+clears pending PCM. A release of a live press (Ratspeak fork,
+`AudioTransmitGate::released`) still sends the PCM queued before it, the end
+of the speech, which may be a shorter Codec2 frame of whole native frames, and
+nothing queued after it. The gate times out after 750 ms without renewal and after a ten
 second burst. This is local PTT policy, not a remote floor-control extension.
 Applications must still bind UI events to the current call and stop on lost
 focus, suspension and release. No memo/container format is changed.
