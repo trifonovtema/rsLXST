@@ -911,6 +911,13 @@ pub enum TelephonyControl {
     SwitchMode {
         mode: CallMode,
     },
+    /// Ratspeak fork: send one signal on the active call's Link, as Python
+    /// `Telephone.signal`, without changing the call. A signal the peer does
+    /// not know (`Signal::Raw`) is ignored by every rsLXST and Python LXST
+    /// peer; Ratspeak sends one before declining a call, to say why.
+    SendSignal {
+        signal: Signal,
+    },
     /// Drop outbound media frames without signalling, as Python `squelch_transmit`.
     SquelchTransmit(bool),
     DisableRemoteModeFollow,
@@ -1155,6 +1162,58 @@ impl CallLinkCloses {
     }
 }
 
+/// Ratspeak fork: what a call's Link learned about its path when it was
+/// established ([`CallLinkPaths`]), for telling a path over a slow radio from
+/// a fast one before a call starts its audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallLinkPath {
+    /// The Link MTU both ends agreed on. Every relay lowers a link request's
+    /// offer to the hardware MTU of the interface it arrived on (an RNode's
+    /// 508, a KISS or serial port's 564), or drops the offer, leaving the
+    /// base 500, when it sends it on over an interface that cannot raise it
+    /// (an RNode, KISS, serial, I2P, UDP, a slow TCP); a peer or relay
+    /// without Link MTU discovery leaves 500 too.
+    pub mtu: u32,
+    /// The round-trip time measured by the Link handshake: the initiator's
+    /// from its request to the proof, the responder's the larger of its own
+    /// and the one the initiator reported.
+    pub rtt: Option<Duration>,
+    /// Hops to the peer, when known.
+    pub hops: Option<u8>,
+}
+
+/// Ratspeak fork: the [`CallLinkPath`] of each call Link, recorded when the
+/// Link is established (before the callee signals AVAILABLE, and so before
+/// the caller identifies) and forgotten when it closes. A clone shares the
+/// record with the service.
+#[derive(Clone, Debug, Default)]
+pub struct CallLinkPaths(std::sync::Arc<std::sync::Mutex<HashMap<LinkId, CallLinkPath>>>);
+
+impl CallLinkPaths {
+    /// The path of this established call Link, while it is open.
+    pub fn get(&self, link_id: LinkId) -> Option<CallLinkPath> {
+        self.0.lock().ok()?.get(&link_id).copied()
+    }
+
+    /// Records a Link's path, as the service does when the Link is
+    /// established (a host's tests can record one the same way).
+    pub fn record(&self, link_id: LinkId, path: CallLinkPath) {
+        if let Ok(mut paths) = self.0.lock() {
+            // Links that closed unseen; keep the record small.
+            if paths.len() >= 64 {
+                paths.clear();
+            }
+            paths.insert(link_id, path);
+        }
+    }
+
+    fn forget(&self, link_id: LinkId) {
+        if let Ok(mut paths) = self.0.lock() {
+            paths.remove(&link_id);
+        }
+    }
+}
+
 pub struct TelephonyServiceParts {
     pub service: TelephonyService,
     pub control_tx: mpsc::Sender<TelephonyControl>,
@@ -1368,6 +1427,11 @@ impl TelephonyService {
     /// side; take it on that call's `CallTerminated`.
     pub fn call_link_closes(&self) -> CallLinkCloses {
         self.call_link_closes.clone()
+    }
+
+    /// Ratspeak fork: the path each call Link learned when it was established.
+    pub fn call_link_paths(&self) -> CallLinkPaths {
+        self.endpoint.link_paths.clone()
     }
 
     pub fn registered(
@@ -1767,6 +1831,19 @@ impl TelephonyService {
             },
             TelephonyControl::SwitchMode { mode } => {
                 let commands = self.core.switch_active_mode(mode);
+                self.control_commands(commands).await
+            }
+            TelephonyControl::SendSignal { signal } => {
+                let commands = self
+                    .core
+                    .active_call()
+                    .ok_or(Error::NoActiveCall)
+                    .map(|active| {
+                        vec![TelephonyCommand::SendSignal {
+                            link_id: active.link_id,
+                            signal,
+                        }]
+                    });
                 self.control_commands(commands).await
             }
             TelephonyControl::SquelchTransmit(squelched) => {
@@ -2780,6 +2857,8 @@ pub struct TelephonyRnsEndpoint {
     closing_links: Vec<ClosingLink>,
     /// Ratspeak fork: Links the peer closed with an authenticated LINKCLOSE.
     closed_by_peer: std::sync::Arc<std::sync::Mutex<HashSet<LinkId>>>,
+    /// Ratspeak fork: the path of each established call Link.
+    link_paths: CallLinkPaths,
 }
 
 /// Ratspeak fork: a Link this side closed, whose LINKCLOSE goes out again
@@ -2899,6 +2978,7 @@ impl TelephonyRnsEndpoint {
             media_drops: HashMap::new(),
             closing_links: Vec::new(),
             closed_by_peer: Default::default(),
+            link_paths: CallLinkPaths::default(),
         })
     }
 
@@ -3176,7 +3256,10 @@ impl TelephonyRnsEndpoint {
         core: &mut TelephonyRuntimeCore,
     ) -> Result<Option<TelephonyStep>, Error> {
         self.try_recv_link_event()?
-            .map(|event| core.accept_link_event(event))
+            .map(|event| {
+                self.note_link_path(&event);
+                core.accept_link_event(event)
+            })
             .transpose()
     }
 
@@ -3186,8 +3269,42 @@ impl TelephonyRnsEndpoint {
     ) -> Result<Option<TelephonyStep>, Error> {
         self.recv_link_event()
             .await?
-            .map(|event| core.accept_link_event(event))
+            .map(|event| {
+                self.note_link_path(&event);
+                core.accept_link_event(event)
+            })
             .transpose()
+    }
+
+    /// Ratspeak fork: the path an established call Link learned, for either
+    /// end: its agreed MTU, handshake round trip and hops.
+    pub fn link_path(&self, link_id: LinkId) -> Option<CallLinkPath> {
+        let link = self
+            .outgoing_links
+            .get(&link_id)
+            .map(|state| &state.link)
+            .or_else(|| self.manager.get_link(&link_id))?;
+        Some(CallLinkPath {
+            mtu: link.get_mtu()?,
+            rtt: link.rtt,
+            hops: link.expected_hops,
+        })
+    }
+
+    /// Ratspeak fork: records a Link's path when it is established, before the
+    /// runtime core sees the event, and forgets it when the Link closes.
+    fn note_link_path(&self, event: &TelephonyLinkEvent) {
+        match event {
+            TelephonyLinkEvent::LinkEstablished { link_id }
+            | TelephonyLinkEvent::IncomingLinkEstablished { link_id }
+            | TelephonyLinkEvent::OutgoingLinkEstablished { link_id } => {
+                if let Some(path) = self.link_path(*link_id) {
+                    self.link_paths.record(*link_id, path);
+                }
+            }
+            TelephonyLinkEvent::LinkClosed { link_id } => self.link_paths.forget(*link_id),
+            _ => {}
+        }
     }
 
     pub fn try_drive_once(

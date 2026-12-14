@@ -60,8 +60,8 @@
       "tier": "experimental",
       "compatibility": "reviewed-snapshot",
       "snapshot": "api/snapshots/lxst-telephony.txt",
-      "itemCount": 413,
-      "sha256": "d20c087867595a741462f5d3afe606df1ed93268d0488ced36b4551859c1763d"
+      "itemCount": 425,
+      "sha256": "3d7176056fe4b2fac4be38a6977cbb472186da6573ab026a3a8245613eb4ef87"
     }
   ],
   "newPackages": []

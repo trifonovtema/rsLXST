@@ -127,6 +127,8 @@ pub lxst_telephony::TelephonyControl::SendOpusFrames::profile: lxst_core::profil
 pub lxst_telephony::TelephonyControl::SendRawFrames
 pub lxst_telephony::TelephonyControl::SendRawFrames::bit_depth: lxst_core::wire::RawBitDepth
 pub lxst_telephony::TelephonyControl::SendRawFrames::frames: alloc::vec::Vec<lxst_core::raw::RawAudioFrame>
+pub lxst_telephony::TelephonyControl::SendSignal
+pub lxst_telephony::TelephonyControl::SendSignal::signal: lxst_core::wire::Signal
 pub lxst_telephony::TelephonyControl::SetAccessPolicy(lxst_telephony::CallerAccessPolicy)
 pub lxst_telephony::TelephonyControl::SetCodec2Transmit
 pub lxst_telephony::TelephonyControl::SetCodec2Transmit::profile: lxst_core::profile::Profile
@@ -266,6 +268,14 @@ pub fn lxst_telephony::AudioTransmitGate::update(&self, u64, bool) -> bool
 pub struct lxst_telephony::CallLinkCloses(_)
 impl lxst_telephony::CallLinkCloses
 pub fn lxst_telephony::CallLinkCloses::take(&self, lxst_telephony::LinkId) -> core::option::Option<lxst_telephony::CallLinkClose>
+pub struct lxst_telephony::CallLinkPath
+pub lxst_telephony::CallLinkPath::hops: core::option::Option<u8>
+pub lxst_telephony::CallLinkPath::mtu: u32
+pub lxst_telephony::CallLinkPath::rtt: core::option::Option<core::time::Duration>
+pub struct lxst_telephony::CallLinkPaths(_)
+impl lxst_telephony::CallLinkPaths
+pub fn lxst_telephony::CallLinkPaths::get(&self, lxst_telephony::LinkId) -> core::option::Option<lxst_telephony::CallLinkPath>
+pub fn lxst_telephony::CallLinkPaths::record(&self, lxst_telephony::LinkId, lxst_telephony::CallLinkPath)
 pub struct lxst_telephony::CallerAccessPolicy
 pub lxst_telephony::CallerAccessPolicy::allowed: lxst_telephony::CallerAllowPolicy
 pub lxst_telephony::CallerAccessPolicy::blocked: alloc::vec::Vec<lxst_telephony::IdentityHash>
@@ -315,6 +325,7 @@ pub fn lxst_telephony::TelephonyRnsEndpoint::discover_remote_telephony_peer(&sel
 pub async fn lxst_telephony::TelephonyRnsEndpoint::drive_once(&mut self, &mut lxst_telephony::TelephonyRuntimeCore) -> core::result::Result<core::option::Option<lxst_telephony::TelephonyDriveStep>, lxst_telephony::Error>
 pub fn lxst_telephony::TelephonyRnsEndpoint::execute_command(&mut self, &lxst_telephony::TelephonyCommand) -> core::result::Result<lxst_telephony::TelephonyCommandEffect, lxst_telephony::Error>
 pub fn lxst_telephony::TelephonyRnsEndpoint::execute_commands(&mut self, &[lxst_telephony::TelephonyCommand]) -> core::result::Result<alloc::vec::Vec<lxst_telephony::TelephonyCommandEffect>, lxst_telephony::Error>
+pub fn lxst_telephony::TelephonyRnsEndpoint::link_path(&self, lxst_telephony::LinkId) -> core::option::Option<lxst_telephony::CallLinkPath>
 pub fn lxst_telephony::TelephonyRnsEndpoint::media_drop_count(&self, lxst_telephony::LinkId) -> u64
 pub fn lxst_telephony::TelephonyRnsEndpoint::queue_frames(&mut self, lxst_telephony::LinkId, impl core::iter::traits::collect::IntoIterator<Item = lxst_core::wire::Frame>) -> core::result::Result<usize, lxst_telephony::Error>
 pub fn lxst_telephony::TelephonyRnsEndpoint::queue_raw_frames(&mut self, lxst_telephony::LinkId, lxst_core::wire::RawBitDepth, impl core::iter::traits::collect::IntoIterator<Item = lxst_core::raw::RawAudioFrame>) -> core::result::Result<usize, lxst_telephony::Error>
@@ -364,6 +375,7 @@ pub lxst_telephony::TelephonyRuntimeSnapshot::pending_link_count: usize
 pub struct lxst_telephony::TelephonyService
 impl lxst_telephony::TelephonyService
 pub fn lxst_telephony::TelephonyService::call_link_closes(&self) -> lxst_telephony::CallLinkCloses
+pub fn lxst_telephony::TelephonyService::call_link_paths(&self) -> lxst_telephony::CallLinkPaths
 pub fn lxst_telephony::TelephonyService::new(lxst_telephony::TelephonyRnsEndpoint, lxst_telephony::TelephonyRuntimeCore, tokio::sync::mpsc::bounded::Receiver<lxst_telephony::TelephonyControl>, tokio::sync::mpsc::bounded::Sender<lxst_telephony::TelephonyServiceEvent>) -> Self
 pub fn lxst_telephony::TelephonyService::registered(tokio::sync::mpsc::bounded::Sender<rns_transport::messages::TransportMessage>, &rns_identity::identity::Identity) -> core::result::Result<lxst_telephony::TelephonyServiceParts, lxst_telephony::Error>
 pub fn lxst_telephony::TelephonyService::registered_with_config(tokio::sync::mpsc::bounded::Sender<rns_transport::messages::TransportMessage>, &rns_identity::identity::Identity, lxst_telephony::TelephonyServiceConfig, lxst_telephony::TelephonyServiceChannelConfig) -> core::result::Result<lxst_telephony::TelephonyServiceParts, lxst_telephony::Error>

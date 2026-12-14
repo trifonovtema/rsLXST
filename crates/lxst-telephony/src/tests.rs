@@ -5891,3 +5891,59 @@ fn a_responder_link_closed_locally_is_not_noted_as_the_peers() {
         .close_link(link_id, CloseReason::DestinationClosed, false);
     assert!(!endpoint.take_closed_by_peer(link_id));
 }
+
+// Ratspeak fork: an established call Link records its path, for either end.
+#[test]
+fn a_call_link_records_its_path_until_it_closes() {
+    let (mut endpoint, _transport_rx, destination_tx, mut core, mut initiator, link_id, _lifecycle) =
+        endpoint_with_responder_link();
+    let paths = endpoint.link_paths.clone();
+    let path = paths.get(link_id).expect("recorded when established");
+    assert_eq!(path.mtu, 500, "the initiator offered the base MTU");
+    assert!(path.rtt.is_some());
+    assert_eq!(Some(path), endpoint.link_path(link_id));
+
+    let close = initiator.teardown(CloseReason::InitiatorClosed).unwrap();
+    destination_tx
+        .try_send(DestinationEvent::InboundPacket {
+            interface_owner: None,
+            raw: Bytes::from(link_data_packet(
+                link_id,
+                rns_wire::context::PacketContext::LinkClose,
+                &close,
+            )),
+            interface_id: 7,
+            metrics: PacketMetrics::default(),
+        })
+        .unwrap();
+    endpoint.try_drive_ready(&mut core).unwrap();
+    assert_eq!(paths.get(link_id), None, "forgotten when the Link closes");
+}
+
+// Ratspeak fork: a raw signal goes out on the active call's Link, which stays as it was.
+#[tokio::test]
+async fn send_signal_sends_one_signal_on_the_active_call() {
+    let (mut service, receiver, link_id, mut transport_rx, _events) =
+        ringing_incoming_service(8, 16, TelephonyServiceConfig::default());
+    let _destination_registration = transport_rx.try_recv().unwrap();
+    assert!(
+        service
+            .handle_control(TelephonyControl::SendSignal {
+                signal: Signal::Raw(0x52),
+            })
+            .await
+    );
+    let (_, sent) = take_outbound(&mut transport_rx);
+    let sent = LxstPacket::decode(&receiver.decrypt(&sent).unwrap()).unwrap();
+    assert_eq!(sent.signals, vec![Signal::Raw(0x52)]);
+    let active = service.core.snapshot().active_call.unwrap();
+    assert_eq!(active.link_id, link_id);
+    assert_eq!(active.status, SignallingStatus::Ringing);
+
+    // A caller ignores a signal it does not know.
+    let mut caller = TelephonyCall::outgoing(Some(Profile::QualityHigh));
+    assert_eq!(
+        caller.receive_signal(Signal::Raw(0x52)),
+        vec![TelephonyAction::IgnoreSignal(Signal::Raw(0x52))]
+    );
+}
